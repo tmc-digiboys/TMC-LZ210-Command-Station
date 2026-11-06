@@ -6,6 +6,7 @@
 //  Uses a RP2350 hardware spinlock for cross-core mutual exclusion.
 // ═══════════════════════════════════════════════════════════════
 #include "loco_repository.h"
+#include "eeprom_store.h"   // eepromStore() — "dcc.steps", see defaultStepMode()
 #include <cstring>
 #include <Arduino.h>
 
@@ -114,7 +115,7 @@ LocoBase* LocoRepository::findOrCreate(uint16_t address) {
             memset(&_locos[i], 0, sizeof(LocoBase));
             _locos[i].address    = address;
             _locos[i].active     = true;
-            _locos[i].stepMode   = 4;          // 128 speed steps
+            _locos[i].stepMode   = defaultStepMode();   // "dcc.steps"
             _locos[i].lastUsedMs = millis();
             _locos[i].forward    = false;       // initially reverse (DR5000 convention)
             _locos[i].ln.slot    = LN_NO_SLOT;
@@ -126,6 +127,20 @@ LocoBase* LocoRepository::findOrCreate(uint16_t address) {
         }
     }
     return nullptr;  // repository full
+}
+
+// defaultStepMode() — see loco_repository.h. "dcc.steps" existed on
+// the DCC HAL page before but was read nowhere (Rob, Nov 2026); it now
+// sets the step mode a newly seen loco starts with. What a throttle
+// reads back for such a loco (XpressNet E3 00/E3 F0, Z21) follows from
+// it, so e.g. a MultiMaus opens a new loco in this mode. A throttle
+// that drives the loco in another mode still overrides it per loco.
+uint8_t LocoRepository::defaultStepMode() {
+    switch (eepromStore().getUint8("dcc.steps", 128)) {
+        case 14: return 0;
+        case 28: return 2;
+        default: return 4;
+    }
 }
 
 // ─────────────────────────────────────────────────────────────

@@ -94,6 +94,9 @@ public:
     // Starts UDP listener on the configured port (EEPROM "z21.port",
     // default Z21_PORT), registers EventBus handler
     void begin()  override;
+    // After a W5500 hardware reset (NetGuard): the UDP socket is gone,
+    // open it again. Only call when Z21 is enabled.
+    void reopenUdp();
 
     // Receives UDP packets, dispatches to appropriate handlers,
     // checks client timeouts

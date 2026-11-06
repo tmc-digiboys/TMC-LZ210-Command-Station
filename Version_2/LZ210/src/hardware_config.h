@@ -8,7 +8,7 @@
 //
 //  Overzicht:
 //    GP0  GP1  — LocoNet (TX/RX)
-//    GP2  GP3  — DCC signaal (+ geïnverteerd)
+//    GP32 GP33 — DCC H-brug EN / PH
 //    GP4        — DCC RailSync (LocoNet booster, via PIO)
 //    GP5        — CDE booster E-signaal (kortsluitdetectie)
 //    GP6  GP7  — OLED display (I2C SDA/SCL)
@@ -33,8 +33,13 @@
 // it's no longer wired to anything.
 
 // ── DCC uitgang ───────────────────────────────────────────────
-#define HW_DCC_PIN          32   // GPIO32 — DCC signaal uitgang
-#define HW_DCC2_PIN         33   // GPIO33 — DCC signaal geïnverteerd (H-bridge)
+// H-bruggen in PH/EN-modus (DCC, SM en CDE delen deze twee signalen).
+// De bibliotheek (TMC-variant) eist EN = PH - 1: de laagste pin is EN,
+// de hoogste PH. Anders start de DCC-generator niet.
+#define HW_DCC_EN_PIN       32   // GPIO32 — EN: H-brug aan/uit, RailCom-gap, inrush-pulsen
+#define HW_DCC_PH_PIN       33   // GPIO33 — PH: het DCC-signaal (polariteit)
+static_assert(HW_DCC_EN_PIN == HW_DCC_PH_PIN - 1,
+              "DCC library (TMC, PH/EN): EN must be PH - 1");
 #define HW_DCC_RAILSYNC_PIN 34   // GPIO34 — DCC RailSync voor LocoNet boosters (PIO)
 #define HW_DCC_FAULT			 35   // GPIO35 — Fault signal for DCC Signal
 #define HW_DCC_ACTIVE		 36	// GPIO36 — Activate /sleep pi DCC H-Bridge

@@ -1,637 +1,490 @@
 #pragma once
 #include <Arduino.h>
+#include <math.h>
 #include "nfault_source.h"
 #include "power_estimator.h"
 #include "trace_log.h"
 
 // ═══════════════════════════════════════════════════════════════
-//  hbridge_guard.h — the nFAULT state machine, one per H-bridge
+//  hbridge_guard.h — the nFAULT/inrush state machine (library v1.2.1+)
 //
-//  Implements the state diagram from the hardware designer
-//  (Aiko Pras, nFault.md / drv8874_09_state_machine.png). It replaces
-//  what had grown into seven independent paths that could each power
-//  the station off, with ~37 settings that compensated for each
-//  other's side effects. There is exactly one state at a time, and
-//  exactly one way out to a power-off: SHORT.
+//  Since DCCInterfaceMaster-TMC 1.2.1 (Aiko, Oct 2026) the H-bridges run
+//  in PH/EN mode with IMODE "quad-level 1": the DRV8874 no longer chops
+//  (no ITRIP), so EVERY nFAULT is an OCP — the chip switched its outputs
+//  off and retries after ~2ms. And startInrushMode(ms) starts the inrush
+//  pattern on EN IMMEDIATELY (2.5us on / 17.5us off), no longer after the
+//  packet in flight.
 //
-//      NORMAL ──nFAULT──▶ IGNORE ──1.5ms──▶ WATCH ──new nFAULT──▶ INRUSH
-//         ▲  ▲                                │                      │
-//         │  └──────── no nFAULT in 20ms ─────┘                   35ms
-//         │                                                          ▼
-//         └────────── no nFAULT for 5ms ──────────────────────── VERIFY
-//                                                                    │
-//      SHORT ◀────────────────────── new nFAULT ─────────────────────┘
-//      SHORT ◀── power estimate over limit (from NORMAL)
+//  So the old IGNORE/WATCH classification is gone. Agreed with Rob:
+//    - EVERY nFAULT starts an inrush, straight from the nFAULT interrupt
+//      (isrFault()), so the pattern is on the track within microseconds.
+//    - It applies to all three bridges: DCC, SM and CDE share the same
+//      PH/EN pins, so there is ONE state machine for all of them. The
+//      bridge whose nFAULT started an episode is remembered for the log
+//      and the statistics. CDE only takes part while sys.cde_enable is on
+//      (otherwise its nFAULT pin floats). SM only while programming
+//      (DccHal sets Params::mask): a short on the layout couples into
+//      the nFAULT pin of a bridge with nothing connected.
+//    - The number of inrush attempts per episode is configurable: a
+//      short right after the first inrush is too optimistic.
 //
-//   NORMAL   DCC on; SENSE is peak-held and fed to the power estimate.
-//   IGNORE   1.5ms. Edges are only counted: the output may still be
-//            switched off by the chip, and a micro short may be gone.
-//   WATCH    20ms. No new nFAULT = micro short, back to NORMAL, no
-//            action. A new nFAULT = a real fault, go to INRUSH.
-//   INRUSH   enterInrushMode(): short pulses too brief to trip OCP let
-//            a loco's capacitor charge. It must be on the track at
-//            least 20ms to do anything, and per the library it only
-//            appears once the packet in flight is finished (up to
-//            ~13ms), hence 35ms in total. Edges are ignored.
-//   VERIFY   leaveInrushMode(), normal DCC again, 5ms. Any nFAULT =
-//            the cause did not go away = SHORT. Optionally (Params::
-//            verifyEdges = 2, setting nf.verify_edges) a single stray
-//            edge is tolerated: on a healthy loco, a lone micro short
-//            landing inside those 5ms cut track power for a second while
-//            the inrush curve and edge count looked like every other
-//            harmless episode (TraceLog, Rob, 2 of 19 inrush runs). A
-//            real fault repeats within ~0.1ms (ITRIP) or ~2ms (OCP), so
-//            requiring a second edge delays a true SHORT by that much,
-//            not more. Default 1 = the designer's rule, unchanged.
-//   SHORT    the host cuts DCC; restarting is the host's decision.
+//      NORMAL ──nFAULT (ISR starts inrush 1)──▶ INRUSH ──library done──▶ VERIFY
+//         ▲                                        ▲                        │
+//         │                                        └── nFAULT, attempt<max ─┤
+//         └──────────── no nFAULT for verify time ──────────────────────────┤
+//      SHORT ◀──────────────────── nFAULT, attempt == max ─────────────────┘
+//      SHORT ◀── power estimate over limit (DCC/SM, from NORMAL)
 //
-//  OCP, ITRIP and micro short are told apart only for statistics, from
-//  the pattern of edges (nFault.md "Onderscheid tussen OCP- en
-//  ITRIP-fouten"): several edges inside the ignore window = ITRIP (it
-//  repeats every 58/100us); the next edge ~1.5-3ms later = OCP (2ms
-//  auto-retry); none = micro short. No decision depends on it.
+//   NORMAL   DCC on, ISR armed. SENSE is peak-held for the power estimate.
+//   INRUSH   the library sends the pattern for `inrushMs` (ending at a
+//            packet boundary) and repeats the packet in flight. nFAULT
+//            edges are only counted; the SENSE curve of the bridge that
+//            started the episode is measured per `measUs` window and
+//            logged when the run ends. Over when isInrushModeEnabled()
+//            returns false (polled).
+//   VERIFY   normal DCC again for `verifyUs`. The ISR is re-armed while
+//            attempts are left, so a new nFAULT starts the next inrush
+//            at once; on the last attempt any nFAULT = SHORT.
+//   SHORT    the host cuts power (and schedules its automatic restart).
 //
-//  INRUSH IN THIS VERSION IS TIME-BASED. Per the designer a falling
-//  SENSE envelope means a charging capacitor and a flat one means a
-//  real short, and that should shorten or end INRUSH. This version
-//  only MEASURES that: SENSE is peak-held per window (a lead period
-//  covering the packet in flight, then windows of `measUs`) and the
-//  curve is logged when INRUSH ends. Nothing is decided from it yet —
-//  the thresholds need to come from real curves, not a guess.
-//
-//  The machine decides on edge TIMESTAMPS from NFaultSource, never on
-//  how often loop() happens to call it.
-//
-//  PULSE LENGTHS (statistics only). NFaultSource also reports every
-//  completed low pulse (how long nFAULT stayed low). The pulses of an
-//  episode (first 8) are appended to its classification line in the
-//  trace log, e.g. "... micro short, no repeat within 20ms -> normal,
-//  low us: 1928", and min/avg/max per class are shown on the web page.
-//  Note what this measures: how long the CHIP held nFAULT low, not how
-//  long the short lasted. After an OCP the DRV8874 keeps nFAULT low
-//  until its ~2ms auto-retry however brief the cause was; an ITRIP
-//  chop is tens of us. So the length mainly tells WHICH mechanism in
-//  the chip acted — a check on the edge-pattern classification.
+//  Threading: the nFAULT GPIO interrupt and loop() both run on core0.
+//  The ISR does: record the edge (NFaultSource), then — if armed —
+//  disarm, start the inrush, bump a sequence number. Everything else
+//  (counting attempts, deciding SHORT, logging) happens here in loop().
+//  An edge is pushed into the ring and the sequence bumped in the same
+//  ISR, so loop() re-reads the sequence before it interprets each edge.
 // ═══════════════════════════════════════════════════════════════
 class HBridgeGuard {
 public:
     // CamelCase on purpose: the DCC library headers #define SHORT, ON, OFF,
-    // ESTOP and SERVICE, and a macro silently destroys an all-caps enumerator
-    // (the compiler then reports a missing closing bracket before a numeric
-    // constant), depending on which header happens to be included first.
-    enum class State : uint8_t { Normal, Ignore, Watch, Inrush, Verify, Shorted };
+    // ESTOP and SERVICE.
+    enum class State : uint8_t { Normal, Inrush, Verify, Shorted };
 
-    // Timing and power parameters. Cheap to build; DccHal refreshes it
-    // from EEPROM a few times per second.
+    static constexpr uint8_t NB = 3;            // bridges: 0 DCC, 1 SM, 2 CDE
+    static constexpr uint8_t MAX_TRIES = 10;
+
     struct Params {
-        uint32_t ignoreUs;      // 1500
-        uint32_t watchUs;       // 20000
-        uint32_t inrushUs;      // 35000, enterInrushMode() to leave
-        uint32_t verifyUs;      // 5000
-        uint32_t measUs;        // inrush curve window, e.g. 2000
-        bool     inrushAllowed; // false for CDE, and for the bridge not driving the track
-        // Power estimate (DCC/SM). limitMw == 0 disables it.
-        uint32_t scaleMvA;      // SENSE mV per ampere
-        uint32_t rdsMohm;       // RDS(on) HS+LS
-        uint32_t limitMw;       // trip level
-        uint8_t  shift;         // time constant, 2^shift ms
-        // How many nFAULT edges inside VERIFY make it a SHORT. 1 is the
-        // designer's rule (any edge); 0 is treated as 1. With 2, a single
-        // stray edge is tolerated and VERIFY is extended once by verifyUs,
-        // within which a second edge must follow — see onEdge().
-        // Trailing field on purpose: older positional initialisers keep working.
-        uint8_t  verifyEdges;
-        // Optional, off by default (0 = the designer's rule: ANY second
-        // nFAULT in WATCH starts an inrush). With skipOther = 1, a second
-        // edge that is neither ITRIP-like (several edges inside IGNORE)
-        // nor OCP-like (~2ms) — i.e. an isolated PAIR of single edges
-        // 3..20ms apart — does NOT start an inrush while the layout is
-        // running. Why (TraceLog from Rob's layout, 79 inrush runs while
-        // running): 36 of them were exactly such pairs, every one ended in
-        // "verify ok" with a median of 0 edges during the whole inrush —
-        // a wheel bouncing over a frog, not a sustained load — yet each
-        // replaced the DCC signal by the 12.5% pattern for ~45ms.
-        // Still an inrush as designed: ITRIP/OCP-like repeats, anything
-        // within ponGraceUs after power-on (the layout really is charging
-        // then: median 153 chopped edges), and a CLUSTER of pairs
-        // (burstN within burstUs) which is not isolated any more.
-        uint8_t  skipOther;
-        uint8_t  burstN;        // 0 = 4
-        uint32_t ponGraceUs;    // 0 = 3 s
-        uint32_t burstUs;       // 0 = 250 ms
-        // Optional, off by default (0 = designer's rule). With skipItrip = 1 a
-        // repeat that classifies as ITRIP (several edges in IGNORE = the chip
-        // chopping cycle by cycle, below OCP) does NOT start an inrush while
-        // running: the DCC signal keeps flowing. Rob's layout: running-time
-        // ITRIP bursts are short, show no big SENSE values and 20% of the
-        // inrush runs they caused ended in a 1 s SHORT. OCP-like repeats and
-        // anything within ponGraceUs after power-on still start an inrush.
-        // Safety net: when skipped ITRIP episodes chain (each within watchUs of
-        // the previous) for longer than itripMaxUs (0 = 50 ms), the chain is
-        // treated as a sustained load and the inrush starts after all.
-        uint8_t  skipItrip;
-        uint32_t itripMaxUs;
+        uint16_t inrushMs;      // pattern duration per attempt (library caps at 50)
+        uint8_t  maxTries;      // inrush attempts per episode, 1..MAX_TRIES
+        uint32_t verifyUs;      // quiet time after an inrush
+        uint32_t measUs;        // SENSE curve window during inrush
+        uint8_t  mask;          // bridges that take part (bit b = bridge b)
     };
-
-    // What the guard needs from its host. Plain function pointers so
-    // this header does not depend on DccHal.
+    // Current limit, per bridge (Rob & Aiko, Oct 2026: shown and set in
+    // mA). Internally still the time-averaged I^2 x RDS(on) of the chip
+    // (that is what heats it); the equivalent current is sqrt(P / RDS),
+    // i.e. the RMS current. limitMa == 0 disables it (CDE).
+    struct PowerParams {
+        uint32_t scaleMvA, rdsMohm, limitMa;
+        uint8_t  shift;
+    };
+    static uint32_t mwToMa(uint32_t mw, uint32_t rdsMohm) {
+        if (!rdsMohm) return 0;
+        return (uint32_t)(1000.0f * sqrtf((float)mw / (float)rdsMohm) + 0.5f);
+    }
     struct Hooks {
-        void (*enterInrush)(void* ctx)                    = nullptr;
-        void (*leaveInrush)(void* ctx)                    = nullptr;
-        void (*shortCircuit)(void* ctx, const char* why)  = nullptr;
-        void* ctx                                         = nullptr;
+        void (*startInrush)(void* ctx, uint16_t ms)                 = nullptr;  // ISR-safe!
+        bool (*inrushRunning)(void* ctx)                            = nullptr;
+        void (*shortCircuit)(void* ctx, uint8_t bridge, const char* why) = nullptr;
+        void* ctx                                                   = nullptr;
     };
 
-    void begin(const char* name, const Hooks& hooks) { _name = name; _h = hooks; }
+    void begin(const char* const names[NB], const Hooks& h) {
+        for (uint8_t b = 0; b < NB; b++) _br[b].name = names[b];
+        _h = h;
+    }
 
-    // Fresh start: power-on. Statistics are kept.
+    // ── ISR side ──────────────────────────────────────────────
+    // Call from the nFAULT interrupt after NFaultSource::isrEdge()
+    // reported a falling edge. Must stay minimal.
+    void isrFault(uint8_t b) {
+        if (!_armed) return;
+        if (!(_isrMask & (1u << b))) return;
+        _armed = false;
+        _isrBridge = b;
+        _isrUs = micros();
+        if (_h.startInrush) _h.startInrush(_h.ctx, _isrMs);
+        _isrSeq = _isrSeq + 1;
+    }
+
+    // ── loop side ─────────────────────────────────────────────
+    // Fresh start (power-on). Statistics are kept.
     void reset(uint32_t nowUs) {
         _now = nowUs;
-        _resetUs = nowUs;            // power-on moment, for the "layout is charging" grace
-        _pairCount = 0; _pairHead = 0;
-        _chainN = 0;
         _state = State::Normal;
-        _ignoredEdges = 0;
-        _curveN = 0;
-        _pwr.reset();
-        _pwrLastUs = nowUs;
-        _peakMv = 0;
-        _samples = 0;
+        _seenSeq = _isrSeq;
+        for (auto& br : _br) { br.pwr.reset(); br.pwrLastUs = nowUs; br.peakMv = 0; }
+        _on = true;
+        _onUs = nowUs;
+        _armed = true;
+    }
+    // After a SHORT that switched off only one bridge (DccHal): back to
+    // NORMAL and armed for the bridges still running. Unlike reset() the
+    // power-on moment and power estimates of the others are kept.
+    void resume(uint32_t nowUs) {
+        _now = nowUs;
+        _state = State::Normal;
+        _seenSeq = _isrSeq;
+        for (auto& br : _br) { br.pwrLastUs = nowUs; br.peakMv = 0; }
+        _armed = true;
+    }
+    // Track power is off: nothing may start, nothing is pending.
+    void idle() {
+        if (_on) { _on = false; _offUs = micros(); }
+        _armed = false;
+        _seenSeq = _isrSeq;
+        if (_state != State::Shorted) _state = State::Normal;
     }
 
-    void resetStats() {
-        _episodes = _nMicro = _nItrip = _nOcp = _nOther = 0;
-        _inrushCount = _verifyOk = _shortCount = _verifyStray = _nSkipped = _nItripSkipped = _nItripEscalated = 0;
-        _pwrMaxMw = 0;
-        _reason[0] = '\0';
-        for (auto& l : _low) l = LowStats{};
-        _lastPulses[0] = '\0';
-        _microMinGapMs = 0; _microFast = 0; _microBurstMax = 0;
-        _microN = 0; _microHead = 0;
+    // Parameters that the ISR uses; call before update().
+    void setIsrParams(const Params& p) {
+        _isrMs   = clampMs(p.inrushMs);
+        _isrMask = p.mask;
     }
 
-    // Call every loop() iteration with the freshest SENSE reading
-    // (mV). Cheap: just keeps the maximum. The ADC is only
-    // MEANINGFUL in NORMAL and INRUSH; in the other states the value
-    // is ignored (the designer: "ADC not read").
-    void feedSense(uint16_t mv) {
-        if (mv > _peakMv) _peakMv = mv;
-        if (_samples < 0xFFFF) _samples++;
+    // While track power is off: still collect the completed nFAULT pulses
+    // (statistics + short-pulse log), so glitches caused by switching
+    // the bridges off are seen too. Falling edges are discarded by the
+    // caller; nothing is decided here.
+    void drainPulses(NFaultSource* const src[NB]) {
+        _now = micros();
+        for (uint8_t b = 0; b < NB; b++) takePulses(*src[b], b);
     }
 
-    // Call every loop() iteration while track power is on.
-    void update(NFaultSource& src, const Params& p, uint32_t nowUs) {
-        _now    = nowUs;
-        _measUs = p.measUs;
-        uint32_t t;
-        while (src.popFall(t)) {
-            takePulses(src, t);     // pulses that ended before this edge
-            advance(t, p);
-            onEdge(t, p);
+    void feedSense(uint8_t b, uint16_t mv) {
+        if (b < NB && mv > _br[b].peakMv) _br[b].peakMv = mv;
+    }
+
+    // Every loop() pass while track power is on.
+    void update(NFaultSource* const src[NB], const Params& p,
+                const PowerParams pp[NB], uint32_t nowUs) {
+        _now = nowUs;
+        _p   = p;
+        if (_p.maxTries < 1) _p.maxTries = 1;
+        if (_p.maxTries > MAX_TRIES) _p.maxTries = MAX_TRIES;
+        if (_p.measUs < 100) _p.measUs = 100;
+        setIsrParams(_p);
+
+        for (uint8_t b = 0; b < NB; b++) takePulses(*src[b], b);
+
+        checkSeq();
+
+        // Inrush still running? Sampled once, with the time of sampling:
+        // edges before tObs belong to the inrush, later ones to VERIFY.
+        bool     ended = false;
+        uint32_t tObs  = 0;
+        if (_state == State::Inrush) {
+            bool running = _h.inrushRunning ? _h.inrushRunning(_h.ctx) : false;
+            tObs = micros();
+            if (running && (uint32_t)(tObs - _inrushStart) > INRUSH_STUCK_US) {
+                traceLog().logf(TraceLevel::WARNING, TraceSource::HBRIDGE,
+                                "inrush still running after %lums -> treated as over",
+                                (unsigned long)((tObs - _inrushStart) / 1000));
+                running = false;
+            }
+            ended = !running;
         }
-        takePulses(src, nowUs);
-        advance(nowUs, p);
-        stage(p);
+
+        for (uint8_t b = 0; b < NB; b++) {
+            uint32_t t;
+            while (src[b]->popFall(t)) {
+                if (!(_p.mask & (1u << b))) continue;     // not taking part (CDE off)
+                checkSeq();
+                if (ended && _state == State::Inrush && reached(t, tObs)) finishInrush(tObs);
+                onEdge(b, t);
+                if (_state == State::Shorted) return;
+            }
+        }
+        if (ended && _state == State::Inrush) finishInrush(tObs);
+
+        if (_state == State::Verify && reached(_now, _verifyStart + _p.verifyUs)) verifyOk();
+
+        if (_state == State::Normal) {
+            for (uint8_t b = 0; b < NB; b++) {
+                powerStage(b, pp[b]);
+                if (_state == State::Shorted) return;
+            }
+        } else if (_state == State::Inrush) {
+            curveStage();
+        }
     }
 
     // ── read-only view for the web interface ──────────────────
-    State       state() const { return _state; }
-    const char* stateName() const { return nameOf(_state); }
-    bool        inrushActive() const { return _state == State::Inrush; }
+    State       state()       const { return _state; }
+    const char* stateName()   const { return nameOf(_state); }
+    uint8_t     attempt()     const { return _attempt; }
+    uint8_t     maxTries()    const { return _p.maxTries; }
     uint32_t    episodes()    const { return _episodes; }
-    uint32_t    nMicro()      const { return _nMicro; }
-    uint32_t    nItrip()      const { return _nItrip; }
-    uint32_t    nOcp()        const { return _nOcp; }
-    uint32_t    nOther()      const { return _nOther; }
-    uint32_t    inrushCount() const { return _inrushCount; }
-    uint32_t    verifyOk()    const { return _verifyOk; }
+    uint32_t    inrushRuns()  const { return _inrushRuns; }
+    uint32_t    verifyOkTotal() const { uint32_t s = 0; for (auto v : _okAt) s += v; return s; }
+    // Episodes that ended well after exactly k inrush runs (1..MAX_TRIES).
+    uint32_t    okAfter(uint8_t k) const { return (k >= 1 && k <= MAX_TRIES) ? _okAt[k - 1] : 0; }
     uint32_t    shortCount()  const { return _shortCount; }
-    uint32_t    verifyStray() const { return _verifyStray; }   // VERIFYs that passed despite a tolerated edge
-    uint32_t    skippedItrip() const { return _nItripSkipped; }   // ITRIP repeats that did not start an inrush
-    uint32_t    itripEscalated() const { return _nItripEscalated; } // ... chains that did after all
-    uint32_t    skippedPairs() const { return _nSkipped; }     // "other" pairs that did not start an inrush
     const char* lastReason()  const { return _reason; }
-    uint32_t    powerMw()     const { return _pwr.equivalentMw(); }
-    // Highest estimate reached since the last stats reset. The estimate
-    // itself is a ~128ms average that sits near zero whenever you happen
-    // to look; this is the number that shows how close a loco really got
-    // to the limit.
-    uint32_t    powerMaxMw()  const { return _pwrMaxMw; }
+    const char* lastEpisode() const { return _lastEpisode; }
 
-    // nFAULT low-pulse lengths (us) per classification, since the last
-    // stats reset. Index: 0 micro short, 1 ITRIP, 2 OCP, 3 other.
     struct LowStats {
         uint32_t n = 0, minUs = 0, maxUs = 0;
         uint64_t sumUs = 0;
         uint32_t avgUs() const { return n ? (uint32_t)(sumUs / n) : 0; }
     };
-    const LowStats& lowStats(uint8_t cls) const { return _low[cls < 4 ? cls : 0]; }
-    // Classification + pulse lengths of the most recent classified episode.
-    const char* lastPulses() const { return _lastPulses; }
+    static constexpr uint32_t FAST_MS = 1000;
+    struct BridgeView {
+        const char* name;
+        uint32_t episodes, inrushEdges, verifyEdges, shorts;
+        uint32_t minGapMs, fast; uint8_t burstMax;
+        uint32_t currentMa, currentMaxMa;   // RMS current estimate now / highest
+        LowStats low;
+    };
+    BridgeView bridge(uint8_t b) const {
+        const Br& br = _br[b < NB ? b : 0];
+        return BridgeView{ br.name, br.episodes, br.inrushEdges, br.verifyEdges, br.shorts,
+                           br.minGapMs, br.fast, br.burstMax,
+                           mwToMa(br.pwr.equivalentMw(), br.rdsMohm),
+                           mwToMa(br.pwrMaxMw, br.rdsMohm), br.low };
+    }
 
-    // Micro shorts in time, since the last stats reset (web page).
-    //   microMinGapMs   shortest time between two consecutive micro shorts (0 = fewer than two)
-    //   microFast       micro shorts that came within MICRO_FAST_MS of the previous one
-    //   microBurstMax   most micro shorts seen within any MICRO_FAST_MS window
-    static constexpr uint32_t MICRO_FAST_MS = 1000;
-    uint32_t    microMinGapMs()  const { return _microMinGapMs; }
-    uint32_t    microFast()      const { return _microFast; }
-    uint8_t     microBurstMax()  const { return _microBurstMax; }
+    void resetStats() {
+        _episodes = _inrushRuns = _shortCount = 0;
+        for (auto& v : _okAt) v = 0;
+        _reason[0] = '\0';
+        _lastEpisode[0] = '\0';
+        for (auto& br : _br) {
+            br.episodes = br.inrushEdges = br.verifyEdges = br.shorts = 0;
+            br.minGapMs = br.fast = 0; br.burstMax = 0;
+            br.epN = br.epHead = 0;
+            br.pwrMaxMw = 0;
+            br.low = LowStats{};
+        }
+    }
 
     static const char* nameOf(State s) {
         switch (s) {
-            case State::Normal: return "NORMAL";
-            case State::Ignore: return "IGNORE";
-            case State::Watch:  return "WATCH";
-            case State::Inrush: return "INRUSH";
-            case State::Verify: return "VERIFY";
-            case State::Shorted:  return "SHORT";
+            case State::Normal:  return "NORMAL";
+            case State::Inrush:  return "INRUSH";
+            case State::Verify:  return "VERIFY";
+            case State::Shorted: return "SHORT";
         }
         return "?";
     }
 
 private:
-    // Packet in flight when INRUSH is requested: the DMA transfer
-    // cannot be interrupted, so the pattern only appears after it
-    // (DCCHardware_RP.inc). The designer puts the longest packet at
-    // ~13ms. SENSE is not measured during this lead.
-    static constexpr uint32_t DCC_MAX_PACKET_US = 13000;
-    // One inrush "packet" (25 x 40us). After leaveInrushMode() the one
-    // in flight still finishes, so VERIFY does not start counting
-    // edges until it is gone (my assumption, not in the designer's
-    // text: otherwise the tail of our own pattern could fail VERIFY).
-    static constexpr uint32_t INRUSH_PACKET_US  = 1000;
-    // Statistics only: nFAULT-to-nFAULT interval that identifies OCP
-    // (2ms auto-retry, with margin).
-    static constexpr uint32_t OCP_MIN_US = 1500;
-    static constexpr uint32_t OCP_MAX_US = 3000;
-    static constexpr uint8_t  MAX_WINDOWS = 48;
+    // The library ends the pattern at a packet boundary after at most
+    // 50ms; well beyond that something is wrong — do not hang in INRUSH.
+    static constexpr uint32_t INRUSH_STUCK_US = 100000;
+    static constexpr uint8_t  MAX_WINDOWS = 50;
+    static constexpr uint8_t  PULSE_MAX = 8;
+    static constexpr uint8_t  EP_RING = 16;
+    static constexpr uint32_t SHORT_PULSE_US = 500;
+    static constexpr uint8_t  SHORT_LOG_MAX  = 5; 
 
-    static bool reached(uint32_t t, uint32_t deadline) {
-        return (int32_t)(t - deadline) >= 0;   // safe across the 71-minute micros() wrap
+    static bool reached(uint32_t t, uint32_t deadline) { return (int32_t)(t - deadline) >= 0; }
+    static uint16_t clampMs(uint16_t ms) { return ms < 1 ? 1 : (ms > 50 ? 50 : ms); }
+
+    // An inrush the ISR started since we last looked.
+    void checkSeq() {
+        uint32_t seq = _isrSeq;
+        if (seq == _seenSeq) return;
+        _seenSeq = seq;
+        uint8_t  b = _isrBridge;
+        uint32_t t = _isrUs;
+        if (_state == State::Normal)      newEpisode(b, t);
+        else if (_state == State::Verify) nextAttempt(b, t);
+        // INRUSH/SHORT: the ISR is not armed then; nothing to do.
     }
 
-    // ── time-driven transitions, evaluated at logical time t ──
-    void advance(uint32_t t, const Params& p) {
-        for (;;) {
-            switch (_state) {
-            case State::Ignore: {
-                uint32_t dl = _t0 + p.ignoreUs;
-                if (!reached(t, dl)) return;
-                _state      = State::Watch;
-                _watchStart = dl;
-                break;                       // re-evaluate: WATCH may be over too
-            }
-            case State::Watch: {
-                uint32_t dl = _watchStart + p.watchUs;
-                if (!reached(t, dl)) return;
-                const char* cls = classify(0, false);
-                if (_cls == Cls::Micro) noteMicroTiming();
-                const char* pl  = notePulses(cls);
-                traceLog().logf(TraceLevel::INFO, TraceSource::HBRIDGE,
-                                "%s %s, no repeat within %lums -> normal%s",
-                                _name, cls, (unsigned long)(p.watchUs / 1000), pl);
-                setNormal();
-                return;
-            }
-            case State::Inrush: {
-                uint32_t dl = _inrushStart + p.inrushUs;
-                if (!reached(t, dl)) return;
-                finishInrush();
-                break;                       // now VERIFY
-            }
-            case State::Verify: {
-                uint32_t dl = _verifyBase + p.verifyUs;
-                if (!reached(t, dl)) return;
-                _verifyOk++;
-                if (_verifyEdges) {
-                    _verifyStray++;
-                    traceLog().logf(TraceLevel::INFO, TraceSource::HBRIDGE,
-                                    "%s verify ok after %u stray edge(s) -> normal",
-                                    _name, (unsigned)_verifyEdges);
-                } else {
-                    traceLog().logf(TraceLevel::INFO, TraceSource::HBRIDGE,
-                                    "%s verify ok -> normal", _name);
-                }
-                setNormal();
-                return;
-            }
-            default:
-                return;
-            }
-        }
+    // An edge that the ISR did NOT turn into an inrush (it came between
+    // the end of a run and re-arming, or the ISR was not armed): the loop
+    // starts the inrush itself, or it is the end of the line.
+    void startFromLoop() {
+        noInterrupts();
+        _armed = false;
+        interrupts();
+        if (_h.startInrush) _h.startInrush(_h.ctx, _isrMs);
     }
 
-    // ── one falling edge, at its own timestamp ────────────────
-    void onEdge(uint32_t t, const Params& p) {
+    void onEdge(uint8_t b, uint32_t t) {
         switch (_state) {
         case State::Normal:
-            _t0           = t;
-            _ignoredEdges = 0;
-            _pulseN       = 0;
-            _pulseMore    = 0;
-            _state        = State::Ignore;
-            _episodes++;
-            {
-                // Time since the previous episode of this bridge, in ms
-                // (millis, so long gaps are right too; micros wraps).
-                uint32_t ms = millis();
-                if (_episodes > 1) {
-                    uint32_t gap = ms - _lastEpisodeMs;
-                    traceLog().logf(TraceLevel::INFO, TraceSource::HBRIDGE,
-                                    "%s nFAULT, episode %lu (+%lu.%lus)", _name, (unsigned long)_episodes,
-                                    (unsigned long)(gap / 1000), (unsigned long)((gap % 1000) / 100));
-                } else {
-                    traceLog().logf(TraceLevel::INFO, TraceSource::HBRIDGE,
-                                    "%s nFAULT, episode %lu", _name, (unsigned long)_episodes);
-                }
-                _lastEpisodeMs = ms;
-                _episodeMs     = ms;
-            }
+            startFromLoop();
+            newEpisode(b, t);
             break;
-        case State::Ignore:
-            if (_ignoredEdges < 0xFFFF) _ignoredEdges++;
-            break;
-        case State::Watch: {
-            uint32_t dt = t - _t0;
-            const char* cls = classify(dt, true);
-            if (p.inrushAllowed && p.skipOther && _cls == Cls::Other && isolatedPair(t, p)) {
-                _nSkipped++;
-                traceLog().logf(TraceLevel::INFO, TraceSource::HBRIDGE,
-                                "%s other, repeat after %luus -> no inrush (running, isolated pair)%s",
-                                _name, (unsigned long)dt, notePulses(cls));
-                setNormal();
-                break;
-            }
-            if (p.inrushAllowed && p.skipItrip && _cls == Cls::Itrip && itripSkippable(t, p)) {
-                _nItripSkipped++;
-                traceLog().logf(TraceLevel::INFO, TraceSource::HBRIDGE,
-                                "%s itrip, %u edges in ignore, repeat after %luus -> no inrush (running)%s",
-                                _name, (unsigned)_ignoredEdges, (unsigned long)dt, notePulses(cls));
-                setNormal();
-                break;
-            }
-            if (p.inrushAllowed) enterInrush(cls, dt);
-            else                 enterVerifyDirect(cls, dt);
-            break;
-        }
         case State::Inrush:
-            if (_inrushEdges < 0xFFFF) _inrushEdges++;
-            if (_winEdges < 255)       _winEdges++;     // for the per-window curve log
+            _br[b].inrushEdges++;
+            _runEdges[b]++;
+            if (b == _epBridge && _winEdges < 255) _winEdges++;
             break;
-        case State::Verify: {
-            // Edges before _verifyStart belong to our own inrush tail.
-            if (!reached(t, _verifyStart)) break;
-            if (_verifyEdges < 0xFFFF) _verifyEdges++;
-            if (_verifyEdges == 1) _verifyFirstUs = t - _verifyStart;
-            uint8_t need = p.verifyEdges ? p.verifyEdges : 1;
-            if (_verifyEdges >= need) {
-                char why[56];
-                snprintf(why, sizeof(why), "nFAULT in verify: %u edge(s), 1st after %luus",
-                         (unsigned)_verifyEdges, (unsigned long)_verifyFirstUs);
-                goShort(why);
+        case State::Verify:
+            if (!reached(t, _verifyStart)) {          // tail of the run just ended
+                _br[b].inrushEdges++;
+                _runEdges[b]++;
+                break;
+            }
+            _br[b].verifyEdges++;
+            if (_attempt < _p.maxTries) {
+                startFromLoop();
+                nextAttempt(b, t);
             } else {
-                // Tolerated for now. A real fault repeats at once (ITRIP every
-                // 58/100us, OCP every ~2ms), so give it one more verify window
-                // to show itself; a stray micro short does not repeat.
-                _verifyBase = t;
+                char why[64];
+                snprintf(why, sizeof(why), "%s nFAULT %luus after inrush %u/%u",
+                         _br[b].name, (unsigned long)(t - _verifyStart),
+                         (unsigned)_attempt, (unsigned)_p.maxTries);
+                goShort(b, why);
             }
             break;
-        }
         default:
             break;
         }
     }
 
-    // ── continuous work that is not an edge ───────────────────
-    void stage(const Params& p) {
-        if (_state == State::Normal) {
-            powerStage(p);
-        } else if (_state == State::Inrush) {
-            if (!p.inrushAllowed) {
-                // The bridge that drives the track changed (service mode
-                // started or ended) while we were in INRUSH.
-                if (_h.leaveInrush) _h.leaveInrush(_h.ctx);
-                traceLog().logf(TraceLevel::WARNING, TraceSource::HBRIDGE,
-                                "%s inrush abandoned: bridge no longer drives the track", _name);
-                setNormal();
-                return;
-            }
-            uint32_t dl = (_winIndex == 0) ? (_inrushStart + DCC_MAX_PACKET_US)
-                                           : (_winStart + p.measUs);
-            if (reached(_now, dl)) closeWindow();
+    void newEpisode(uint8_t b, uint32_t t) {
+        _episodes++;
+        _epBridge  = b;
+        // The flank's own timestamp (NFaultSource) is taken a few us
+        // BEFORE t (the ISR starts the inrush in between), so without a
+        // margin the pulse that started the episode fell outside it and
+        // the log said "no completed pulse".
+        _epStartUs = t - 100;
+        _attempt   = 0;
+        _pulseN = 0; _pulseMore = 0;
+        Br& br = _br[b];
+        br.episodes++;
+        uint32_t ms = millis();
+        noteEpisodeTiming(br, ms);
+        if (br.lastEpMs && br.episodes > 1) {
+            uint32_t gap = ms - br.lastEpMs;
+            traceLog().logf(TraceLevel::INFO, TraceSource::HBRIDGE,
+                            "%s nFAULT, episode %lu (+%lu.%lus) -> inrush",
+                            br.name, (unsigned long)_episodes,
+                            (unsigned long)(gap / 1000), (unsigned long)((gap % 1000) / 100));
+        } else {
+            traceLog().logf(TraceLevel::INFO, TraceSource::HBRIDGE,
+                            "%s nFAULT, episode %lu -> inrush", br.name, (unsigned long)_episodes);
         }
+        br.lastEpMs = ms;
+        enterInrush(t);
     }
 
-    void powerStage(const Params& p) {
-        if (p.limitMw == 0) {
-            _peakMv    = 0;
-            _pwrLastUs = _now;
-            return;
+    void nextAttempt(uint8_t b, uint32_t t) {
+        traceLog().logf(TraceLevel::INFO, TraceSource::HBRIDGE,
+                        "%s nFAULT %luus into verify -> inrush %u/%u",
+                        _br[b].name, (unsigned long)(t - _verifyStart),
+                        (unsigned)(_attempt + 1), (unsigned)_p.maxTries);
+        enterInrush(t);
+    }
+
+    void enterInrush(uint32_t t) {
+        _attempt++;
+        _inrushRuns++;
+        _state       = State::Inrush;
+        _inrushStart = t;
+        for (auto& e : _runEdges) e = 0;
+        _curveN   = 0;
+        _winStart = _now;
+        _winEdges = 0;
+        _br[_epBridge].peakMv = 0;
+    }
+
+    void finishInrush(uint32_t tEnd) {
+        closeWindow();
+        logRun(tEnd);
+        _state       = State::Verify;
+        _verifyStart = tEnd;
+        // Re-arm: while attempts are left the ISR starts the next inrush
+        // itself; on the last attempt it stays disarmed (nFAULT = SHORT).
+        // (The ISR is disarmed during INRUSH, so no trigger can be pending.)
+        _armed = (_attempt < _p.maxTries);
+    }
+
+    void verifyOk() {
+        // An nFAULT may have started the next inrush from the ISR after
+        // this pass looked: then that wins. Checked with interrupts off,
+        // so nothing can slip in between the check and re-arming.
+        noInterrupts();
+        bool pending = (_isrSeq != _seenSeq);
+        if (!pending) _armed = true;
+        interrupts();
+        if (pending) { checkSeq(); return; }
+        if (_attempt >= 1 && _attempt <= MAX_TRIES) _okAt[_attempt - 1]++;
+        const char* pl = pulseText();
+        snprintf(_lastEpisode, sizeof(_lastEpisode), "%s: ok after %u inrush%s",
+                 _br[_epBridge].name, (unsigned)_attempt, pl);
+        traceLog().logf(TraceLevel::INFO, TraceSource::HBRIDGE,
+                        "%s verify ok after inrush %u/%u -> normal%s",
+                        _br[_epBridge].name, (unsigned)_attempt, (unsigned)_p.maxTries, pl);
+        _state = State::Normal;
+        for (auto& br : _br) { br.pwrLastUs = _now; br.peakMv = 0; }
+    }
+
+    void goShort(uint8_t b, const char* why) {
+        noInterrupts();
+        _armed = false;
+        interrupts();
+        snprintf(_reason, sizeof(_reason), "%s", why);
+        _state = State::Shorted;
+        _shortCount++;
+        _br[b].shorts++;
+        if (_attempt) {
+            snprintf(_lastEpisode, sizeof(_lastEpisode), "%s: SHORT after %u inrush%s",
+                     _br[_epBridge].name, (unsigned)_attempt, pulseText());
         }
-        uint32_t el = _now - _pwrLastUs;
+        traceLog().logf(TraceLevel::WARNING, TraceSource::HBRIDGE, "-> SHORT: %s", _reason);
+        if (_h.shortCircuit) _h.shortCircuit(_h.ctx, b, _reason);
+    }
+
+    // ── power estimate (NORMAL only) ──────────────────────────
+    void powerStage(uint8_t b, const PowerParams& pp) {
+        Br& br = _br[b];
+        br.rdsMohm = pp.rdsMohm;
+        if (pp.limitMa == 0 || pp.rdsMohm == 0) { br.peakMv = 0; br.pwrLastUs = _now; return; }
+        uint32_t limitMw = (uint32_t)(((uint64_t)pp.limitMa * pp.limitMa * pp.rdsMohm) / 1000000ULL);
+        uint32_t el = _now - br.pwrLastUs;
         if (el < 1000) return;
         uint32_t ms    = el / 1000;
         uint8_t  steps = ms > 16 ? 16 : (uint8_t)ms;
-        _pwr.integrate(_peakMv, p.scaleMvA, p.rdsMohm, p.shift, steps);
-        _pwrLastUs += ms * 1000;
-        _peakMv     = 0;
-        uint32_t mw = _pwr.equivalentMw();
-        if (mw > _pwrMaxMw) _pwrMaxMw = mw;   // peak hold, for the web page (a snapshot says little)
-        if (mw >= p.limitMw) {
-            char why[48];
-            snprintf(why, sizeof(why), "sustained power %lu mW >= %lu mW",
-                     (unsigned long)mw, (unsigned long)p.limitMw);
-            goShort(why);
+        br.pwr.integrate(br.peakMv, pp.scaleMvA, pp.rdsMohm, pp.shift, steps);
+        br.pwrLastUs += ms * 1000;
+        br.peakMv     = 0;
+        uint32_t mw = br.pwr.equivalentMw();
+        if (mw > br.pwrMaxMw) br.pwrMaxMw = mw;
+        if (mw >= limitMw) {
+            char why[64];
+            snprintf(why, sizeof(why), "%s sustained current %lu mA >= %lu mA",
+                     br.name, (unsigned long)mwToMa(mw, pp.rdsMohm), (unsigned long)pp.limitMa);
+            _attempt = 0;
+            goShort(b, why);
         }
     }
 
-    // ── statistics-only classification ────────────────────────
-    enum class Cls : uint8_t { Micro, Itrip, Ocp, Other };
-    Cls _cls = Cls::Micro;
-
-    const char* classify(uint32_t dtUs, bool hasWatchEdge) {
-        if (_ignoredEdges >= 2) { _cls = Cls::Itrip; _nItrip++; return "ITRIP"; }
-        if (hasWatchEdge) {
-            if (dtUs >= OCP_MIN_US && dtUs <= OCP_MAX_US) { _cls = Cls::Ocp; _nOcp++; return "OCP"; }
-            _cls = Cls::Other; _nOther++; return "other";
-        }
-        _cls = Cls::Micro;
-        _nMicro++;
-        return "micro short";
+    // ── inrush SENSE curve (measurement only) ─────────────────
+    void curveStage() {
+        if (reached(_now, _winStart + _p.measUs)) closeWindow();
     }
-
-    // Is this "other" pair an isolated one, i.e. safe to leave alone?
-    bool isolatedPair(uint32_t t, const Params& p) {
-        uint32_t grace = p.ponGraceUs ? p.ponGraceUs : 3000000UL;
-        if ((uint32_t)(t - _resetUs) < grace) return false;     // layout still charging
-        uint8_t  n = p.burstN ? p.burstN : 4;
-        if (n > PAIR_RING) n = PAIR_RING;
-        uint32_t w = p.burstUs ? p.burstUs : 250000UL;
-        _pairTs[_pairHead] = t;
-        _pairHead = (uint8_t)((_pairHead + 1) % PAIR_RING);
-        if (_pairCount < PAIR_RING) _pairCount++;
-        uint8_t cnt = 0;
-        for (uint8_t i = 0; i < _pairCount; i++)
-            if ((uint32_t)(t - _pairTs[i]) <= w) cnt++;
-        if (cnt >= n) { _pairCount = 0; _pairHead = 0; return false; }   // a cluster
-        return true;
-    }
-
-    // true = skip this ITRIP repeat. false = power-on grace, or a chain of
-    // skipped ITRIP episodes that lasts longer than itripMaxUs (sustained load).
-    bool itripSkippable(uint32_t t, const Params& p) {
-        uint32_t grace = p.ponGraceUs ? p.ponGraceUs : 3000000UL;
-        if ((uint32_t)(t - _resetUs) < grace) return false;
-        uint32_t maxUs = p.itripMaxUs ? p.itripMaxUs : 50000UL;
-        uint32_t gap   = p.watchUs ? p.watchUs : 20000UL;
-        if (_chainN == 0 || (uint32_t)(t - _chainLastUs) > gap) {
-            _chainN = 0;
-            _chainStart = _t0;
-        }
-        _chainN++;
-        _chainLastUs = t;
-        if ((uint32_t)(t - _chainStart) >= maxUs) {
-            _chainN = 0;
-            _nItripEscalated++;
-            traceLog().logf(TraceLevel::WARNING, TraceSource::HBRIDGE,
-                            "%s itrip chain of %luus -> sustained, inrush after all",
-                            _name, (unsigned long)(t - _chainStart));
-            return false;
-        }
-        return true;
-    }
-
-    // ── INRUSH ────────────────────────────────────────────────
-    void enterInrush(const char* cls, uint32_t dtUs) {
-        _inrushCount++;
-        _state       = State::Inrush;
-        _inrushStart = _now;
-        _inrushEdges = 0;
-        _curveN      = 0;
-        _winIndex    = 0;
-        _winStart    = _now;
-        _peakMv      = 0;
-        _samples     = 0;
-        _leadSamples = 0;
-        _winEdges    = 0;
-        traceLog().logf(TraceLevel::INFO, TraceSource::HBRIDGE,
-                        "%s %s, repeat after %luus (%u edges while ignoring) -> inrush%s",
-                        _name, cls, (unsigned long)dtUs, (unsigned)_ignoredEdges, notePulses(cls));
-        if (_h.enterInrush) _h.enterInrush(_h.ctx);
-    }
-
-    // Close the current measurement window: record its peak.
-    // ── micro shorts in time (statistics only) ───────────────
-    // Uses the episode's start time. Keeps the last MICRO_RING start
-    // times to count how many fell within MICRO_FAST_MS.
-    void noteMicroTiming() {
-        uint32_t ms = _episodeMs;
-        if (_microN) {
-            uint8_t  prev = (uint8_t)((_microHead + MICRO_RING - 1) % MICRO_RING);
-            uint32_t gap  = ms - _microTs[prev];
-            if (_microMinGapMs == 0 || gap < _microMinGapMs) _microMinGapMs = gap ? gap : 1;
-            if (gap < MICRO_FAST_MS) _microFast++;
-        }
-        _microTs[_microHead] = ms;
-        _microHead = (uint8_t)((_microHead + 1) % MICRO_RING);
-        if (_microN < MICRO_RING) _microN++;
-        uint8_t inWin = 0;
-        for (uint8_t i = 0; i < _microN; i++)
-            if ((uint32_t)(ms - _microTs[i]) < MICRO_FAST_MS) inWin++;
-        if (inWin > _microBurstMax) _microBurstMax = inWin;
-    }
-
-    // ── nFAULT pulse lengths (statistics only) ───────────────
-    // Take every completed pulse that ended at or before t (its rising
-    // edge), so a pulse is attributed before the state machine moves on
-    // past that moment. Pulses of the current episode are kept; pulses
-    // that belong to no episode (an inrush/verify tail, NORMAL) are
-    // dropped — only the classification window is of interest.
-    void takePulses(NFaultSource& src, uint32_t t) {
-        uint32_t f, low;
-        while (src.peekPulse(f, low)) {
-            if (!reached(t, f + low)) return;      // ends after t: later
-            src.dropPulse();
-            bool inEpisode = (_state == State::Ignore || _state == State::Watch)
-                             && reached(f, _t0);
-            if (!inEpisode) continue;
-            if (_pulseN < PULSE_MAX) _pulses[_pulseN++] = low;
-            else if (_pulseMore < 0xFFFF) _pulseMore++;
-        }
-    }
-
-    // Called once per classified episode: adds its pulses to the
-    // statistics of its class and returns ", low us: a b c (+n)" for the
-    // log line (empty if nFAULT was still low / no pulse completed).
-    const char* notePulses(const char* clsName) {
-        LowStats& st = _low[(uint8_t)_cls < 4 ? (uint8_t)_cls : 0];
-        int n = 0;
-        _pulseBuf[0] = '\0';
-        if (_pulseN) n = snprintf(_pulseBuf, sizeof(_pulseBuf), ", low us:");
-        for (uint8_t i = 0; i < _pulseN && n > 0 && n < (int)sizeof(_pulseBuf) - 8; i++) {
-            uint32_t v = _pulses[i];
-            if (st.n == 0 || v < st.minUs) st.minUs = v;
-            if (v > st.maxUs) st.maxUs = v;
-            st.sumUs += v; st.n++;
-            n += snprintf(_pulseBuf + n, sizeof(_pulseBuf) - n, " %lu", (unsigned long)v);
-        }
-        if (_pulseMore && n > 0 && n < (int)sizeof(_pulseBuf) - 8)
-            snprintf(_pulseBuf + n, sizeof(_pulseBuf) - n, " +%u", (unsigned)_pulseMore);
-        if (!_pulseN) snprintf(_pulseBuf, sizeof(_pulseBuf), ", nFAULT still low");
-        snprintf(_lastPulses, sizeof(_lastPulses), "%s%s", clsName, _pulseBuf);
-        _pulseN = 0;            // counted once, even if logged again later
-        _pulseMore = 0;
-        return _pulseBuf;
-    }
-
     void closeWindow() {
         if (_curveN < MAX_WINDOWS) {
-            _curve[_curveN]      = _peakMv;
+            _curve[_curveN]      = _br[_epBridge].peakMv;
             _curveEdges[_curveN] = _winEdges;
             _curveN++;
         }
-        if (_winIndex == 0) _leadSamples = _samples;
+        _br[_epBridge].peakMv = 0;
         _winEdges = 0;
-        _peakMv   = 0;
-        _samples  = 0;
         _winStart = _now;
-        _winIndex++;
     }
-
-    void finishInrush() {
-        if (_samples > 0 || _curveN == 0) closeWindow();   // flush the last window
-        if (_h.leaveInrush) _h.leaveInrush(_h.ctx);
-        logCurve();
-        _state       = State::Verify;
-        _verifyStart = _now + INRUSH_PACKET_US;
-        _verifyBase  = _verifyStart;
-        _verifyEdges = 0;
-    }
-
-    // Measurement only — nothing is decided from these values yet.
-    // Reading the values: SENSE saturates where the chip chops. At ITRIP
-    // V(IPROPI) equals VREF, which sits right at the top of the ADC range
-    // (a reading of ~3230mV, identical every time, is that ceiling), so
-    // anything above ITRIP is invisible here — 5A and 15A both read full
-    // scale. A value without an edge count next to it had no nFAULT edge
-    // in that window; one WITH an edge count coincided with the chip
-    // actually tripping, which is how a real ITRIP-level reading is told
-    // from an ADC artefact.
-    // curve[0] is the lead period (packet in flight), the rest are
-    // windows of _measUs. One line per ~10 values to stay inside the
-    // trace line length.
-    void logCurve() {
+    // SENSE saturates at the top of the ADC range (~3230mV); a value with
+    // an edge count coincided with nFAULT. On the DCC bridge 499 mV/A, SM
+    // 2490 mV/A (see dcc.sense_mv_a / sm.sense_mv_a).
+    void logRun(uint32_t tEnd) {
         traceLog().logf(TraceLevel::INFO, TraceSource::HBRIDGE,
-                        "%s inrush over after %lums: lead=%umV (%u samples, %u edges), %u nFAULT edges during",
-                        _name, (unsigned long)((_now - _inrushStart) / 1000),
-                        (unsigned)(_curveN ? _curve[0] : 0), (unsigned)_leadSamples,
-                        (unsigned)(_curveN ? _curveEdges[0] : 0), (unsigned)_inrushEdges);
-        uint8_t i = 1;
+                        "inrush %u/%u over after %lu.%lums, nFAULT edges during: DCC %u SM %u CDE %u",
+                        (unsigned)_attempt, (unsigned)_p.maxTries,
+                        (unsigned long)((tEnd - _inrushStart) / 1000),
+                        (unsigned long)(((tEnd - _inrushStart) % 1000) / 100),
+                        (unsigned)_runEdges[0], (unsigned)_runEdges[1], (unsigned)_runEdges[2]);
+        uint8_t i = 0;
         while (i < _curveN) {
             char buf[TRACE_LOG_MSG_MAX];
-            int n = snprintf(buf, sizeof(buf), "%s curve, peak mV[/nFAULT edges] per %luus window:",
-                             _name, (unsigned long)_measUs);
+            int n = snprintf(buf, sizeof(buf), "%s curve, peak mV[/nFAULT edges] per %luus:",
+                             _br[_epBridge].name, (unsigned long)_p.measUs);
             uint8_t cnt = 0;
             while (i < _curveN && cnt < 10 && n > 0 && n < (int)sizeof(buf) - 12) {
                 if (_curveEdges[i])
@@ -644,96 +497,153 @@ private:
         }
     }
 
-    // A bridge that cannot do inrush (CDE, or the one not driving the
-    // track) skips it and goes straight to the verification.
-    void enterVerifyDirect(const char* cls, uint32_t dtUs) {
-        _state       = State::Verify;
-        _verifyStart = _now;
-        _verifyBase  = _verifyStart;
-        _verifyEdges = 0;
+    // ── nFAULT pulse lengths (statistics only) ────────────────
+    // Every completed low pulse goes into its bridge's statistics; those
+    // of the episode's own bridge since the episode started are also
+    // listed (first 8) on the episode's closing log line. With quad-level
+    // 1 every pulse should be an OCP: ~1900-2000us.
+    void takePulses(NFaultSource& src, uint8_t b) {
+        uint32_t f, low;
+        while (src.peekPulse(f, low)) {
+            if (!reached(_now, f + low)) return;
+            src.dropPulse();
+            LowStats& st = _br[b].low;
+            if (st.n == 0 || low < st.minUs) st.minUs = low;
+            if (low > st.maxUs) st.maxUs = low;
+            st.sumUs += low; st.n++;
+            if (low < SHORT_PULSE_US) logShortPulse(b, f, low);
+            if (_state != State::Normal && b == _epBridge && reached(f, _epStartUs)) {
+                if (_pulseN < PULSE_MAX) _pulses[_pulseN++] = low;
+                else if (_pulseMore < 0xFFFF) _pulseMore++;
+            }
+        }
+    }
+    // ── short nFAULT pulses (diagnostics, Rob/Aiko Oct 2026) ──
+    // With IMODE quad-level 1 every nFAULT should be an OCP, held low for
+    // ~1.9ms. Pulses of a few to tens of us were seen anyway, outside the
+    // episodes and on SM/CDE with nothing connected. Each one is logged
+    // with what was going on at that moment, to find their cause. At most
+    // SHORT_LOG_MAX lines per second; the rest are counted and reported.
+    void logShortPulse(uint8_t b, uint32_t f, uint32_t low) {
+        uint32_t ms = millis();
+        if ((uint32_t)(ms - _shortLogWinMs) >= 1000) {
+            if (_shortLogDropped)
+                traceLog().logf(TraceLevel::INFO, TraceSource::HBRIDGE,
+                                "short nFAULT pulses: %u more not logged", (unsigned)_shortLogDropped);
+            _shortLogWinMs = ms; _shortLogN = 0; _shortLogDropped = 0;
+        }
+        if (_shortLogN >= SHORT_LOG_MAX) { if (_shortLogDropped < 0xFFFF) _shortLogDropped++; return; }
+        _shortLogN++;
+        char ctx[56];
+        if (!_on) {
+            snprintf(ctx, sizeof(ctx), "track power off, %ldus after switching off",
+                     (long)(int32_t)(f - _offUs));
+        } else if ((uint32_t)(f - _onUs) < 1000000UL) {
+            snprintf(ctx, sizeof(ctx), "%luus after power on, %s",
+                     (unsigned long)(f - _onUs), nameOf(_state));
+        } else if (_state == State::Inrush || _state == State::Verify) {
+            snprintf(ctx, sizeof(ctx), "%s %u/%u, episode bridge %s",
+                     nameOf(_state), (unsigned)_attempt, (unsigned)_p.maxTries, _br[_epBridge].name);
+        } else {
+            snprintf(ctx, sizeof(ctx), "%s", nameOf(_state));
+        }
+        bool inUse = (_p.mask & (1u << b)) != 0;
         traceLog().logf(TraceLevel::INFO, TraceSource::HBRIDGE,
-                        "%s %s, repeat after %luus -> verify (no inrush on this bridge)%s",
-                        _name, cls, (unsigned long)dtUs, notePulses(cls));
+                        "%s short nFAULT pulse %luus (%s%s)", _br[b].name,
+                        (unsigned long)low, ctx, inUse ? "" : ", bridge not in use");
     }
 
-    void setNormal() {
-        _state     = State::Normal;
-        _pwrLastUs = _now;
-        _peakMv    = 0;
-        _samples   = 0;
+    const char* pulseText() {
+        int n = 0;
+        _pulseBuf[0] = '\0';
+        if (!_pulseN) { snprintf(_pulseBuf, sizeof(_pulseBuf), ", no completed pulse"); return _pulseBuf; }
+        n = snprintf(_pulseBuf, sizeof(_pulseBuf), ", low us:");
+        for (uint8_t i = 0; i < _pulseN && n > 0 && n < (int)sizeof(_pulseBuf) - 8; i++)
+            n += snprintf(_pulseBuf + n, sizeof(_pulseBuf) - n, " %lu", (unsigned long)_pulses[i]);
+        if (_pulseMore && n > 0 && n < (int)sizeof(_pulseBuf) - 8)
+            snprintf(_pulseBuf + n, sizeof(_pulseBuf) - n, " +%u", (unsigned)_pulseMore);
+        return _pulseBuf;
     }
 
-    void goShort(const char* why) {
-        if (_state == State::Inrush && _h.leaveInrush) _h.leaveInrush(_h.ctx);
-        snprintf(_reason, sizeof(_reason), "%s", why);
-        _state = State::Shorted;
-        _shortCount++;
-        traceLog().logf(TraceLevel::WARNING, TraceSource::HBRIDGE,
-                        "%s -> SHORT: %s", _name, _reason);
-        if (_h.shortCircuit) _h.shortCircuit(_h.ctx, _reason);
+    // ── per bridge ────────────────────────────────────────────
+    struct Br {
+        const char*    name = "";
+        uint32_t       episodes = 0, inrushEdges = 0, verifyEdges = 0, shorts = 0;
+        LowStats       low;
+        // episodes in time
+        uint32_t       lastEpMs = 0;
+        uint32_t       epTs[EP_RING] = {0};
+        uint8_t        epHead = 0, epN = 0;
+        uint32_t       minGapMs = 0, fast = 0;
+        uint8_t        burstMax = 0;
+        // power estimate + SENSE peak hold
+        PowerEstimator pwr;
+        uint32_t       pwrLastUs = 0, pwrMaxMw = 0;
+        uint32_t       rdsMohm = 0;          // for the mA display
+        uint16_t       peakMv = 0;
+    };
+    static void noteEpisodeTiming(Br& br, uint32_t ms) {
+        if (br.epN) {
+            uint8_t  prev = (uint8_t)((br.epHead + EP_RING - 1) % EP_RING);
+            uint32_t gap  = ms - br.epTs[prev];
+            if (br.minGapMs == 0 || gap < br.minGapMs) br.minGapMs = gap ? gap : 1;
+            if (gap < FAST_MS) br.fast++;
+        }
+        br.epTs[br.epHead] = ms;
+        br.epHead = (uint8_t)((br.epHead + 1) % EP_RING);
+        if (br.epN < EP_RING) br.epN++;
+        uint8_t inWin = 0;
+        for (uint8_t i = 0; i < br.epN; i++)
+            if ((uint32_t)(ms - br.epTs[i]) < FAST_MS) inWin++;
+        if (inWin > br.burstMax) br.burstMax = inWin;
     }
 
     // ── state ─────────────────────────────────────────────────
-    const char*    _name = "";
     Hooks          _h{};
+    Params         _p{10, 3, 5000, 1000, 0x03};
     State          _state = State::Normal;
     uint32_t       _now = 0;
-    uint32_t       _measUs = 2000;
+    Br             _br[NB];
 
-    uint32_t       _t0 = 0;            // first edge of the episode
-    uint32_t       _watchStart = 0;
+    // ISR shared
+    volatile bool     _armed = false;
+    volatile uint8_t  _isrMask = 0x03;
+    volatile uint16_t _isrMs = 10;
+    volatile uint8_t  _isrBridge = 0;
+    volatile uint32_t _isrUs = 0;
+    volatile uint32_t _isrSeq = 0;
+    uint32_t          _seenSeq = 0;
+
+    // track power on/off moments, short-pulse log rate limit
+    bool           _on = false;
+    uint32_t       _onUs = 0, _offUs = 0;
+    uint32_t       _shortLogWinMs = 0;
+    uint8_t        _shortLogN = 0;
+    uint16_t       _shortLogDropped = 0;
+
+    // episode
+    uint8_t        _epBridge = 0;
+    uint32_t       _epStartUs = 0;
+    uint8_t        _attempt = 0;
     uint32_t       _inrushStart = 0;
     uint32_t       _verifyStart = 0;
-    static constexpr uint8_t PAIR_RING = 8;
-    uint32_t       _resetUs = 0;
-    uint32_t       _pairTs[PAIR_RING] = {0};
-    uint8_t        _pairHead = 0, _pairCount = 0;
-    uint32_t       _nSkipped = 0;
-    uint32_t       _nItripSkipped = 0, _nItripEscalated = 0;
-    uint32_t       _chainStart = 0, _chainLastUs = 0;
-    uint8_t        _chainN = 0;
-    uint32_t       _verifyBase = 0;      // VERIFY ends verifyUs after this (moved by a tolerated edge)
-    uint16_t       _verifyEdges = 0;     // edges seen in the current VERIFY
-    uint32_t       _verifyFirstUs = 0;   // when the first one came, after VERIFY started
-    uint16_t       _ignoredEdges = 0;
-    uint16_t       _inrushEdges = 0;
+    uint16_t       _runEdges[NB] = {0};
 
-    // inrush curve
+    // curve
     uint16_t       _curve[MAX_WINDOWS] = {0};
-    uint8_t        _curveEdges[MAX_WINDOWS] = {0};  // nFAULT falling edges seen in each window
-    uint8_t        _winEdges = 0;
-    uint8_t        _curveN = 0;
-    uint8_t        _winIndex = 0;
+    uint8_t        _curveEdges[MAX_WINDOWS] = {0};
+    uint8_t        _curveN = 0, _winEdges = 0;
     uint32_t       _winStart = 0;
-    uint16_t       _samples = 0;
-    uint16_t       _leadSamples = 0;
-    uint16_t       _peakMv = 0;
 
-    // power estimate
-    PowerEstimator _pwr;
-    uint32_t       _pwrLastUs = 0;
-    uint32_t       _pwrMaxMw = 0;
-
-    // statistics
-    uint32_t       _episodes = 0, _nMicro = 0, _nItrip = 0, _nOcp = 0, _nOther = 0;
-    uint32_t       _inrushCount = 0, _verifyOk = 0, _shortCount = 0, _verifyStray = 0;
-    char           _reason[56] = "";
-
-    // nFAULT pulse lengths
-    static constexpr uint8_t PULSE_MAX = 8;
+    // pulses of the current episode
     uint32_t       _pulses[PULSE_MAX] = {0};
     uint8_t        _pulseN = 0;
     uint16_t       _pulseMore = 0;
     char           _pulseBuf[64] = "";
-    char           _lastPulses[80] = "";
-    LowStats       _low[4];
 
-    // episode timing / micro shorts in time
-    uint32_t       _lastEpisodeMs = 0;
-    uint32_t       _episodeMs = 0;
-    static constexpr uint8_t MICRO_RING = 16;
-    uint32_t       _microTs[MICRO_RING] = {0};
-    uint8_t        _microHead = 0, _microN = 0;
-    uint32_t       _microMinGapMs = 0, _microFast = 0;
-    uint8_t        _microBurstMax = 0;
+    // statistics
+    uint32_t       _episodes = 0, _inrushRuns = 0, _shortCount = 0;
+    uint32_t       _okAt[MAX_TRIES] = {0};
+    char           _reason[64] = "";
+    char           _lastEpisode[96] = "";
 };

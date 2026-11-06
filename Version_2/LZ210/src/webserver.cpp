@@ -10,6 +10,7 @@
 #include "trace_log.h"             // traceLog()
 #include "loco_repository.h"      // locoRepo()
 #include "eeprom_store.h"         // eepromStore()
+#include "net_guard.h"            // gNetGuard
 #include <SPI.h>
 #include <utility/w5100.h>          // W5100.readSnSR/readSnPORT/readSnMR (socket diagnostics)
 #include <stdio.h>
@@ -159,8 +160,8 @@ void Webserver::_logSockets() {
 //
 //  For GET requests: serves the stylesheet, the JSON status endpoint,
 //  or the main page (extracting the `?p=` query parameter to select
-//  which panel to render, defaulting to "internet" if none was
-//  given). Any other GET path is redirected to "/".
+//  which panel to render, defaulting to "status" — the read-only
+//  start page — if none was given). Any other GET path is redirected to "/".
 //
 //  For POST requests: dispatches to the matching action based on
 //  path —
@@ -197,8 +198,9 @@ void Webserver::_handleClient(EthernetClient& client) {
         if (_pathEquals(req.path, "/style.css")) { _handleCss(client); return; }
         if (_pathEquals(req.path, "/status"))    { _handleStatus(client); return; }
         if (_pathEquals(req.path, "/")) {
-            // Read the ?p= parameter to select the panel
-            char panel[32] = "internet";
+            // Read the ?p= parameter to select the panel; without one
+            // the site opens on the read-only Status panel.
+            char panel[32] = "status";
             const char* pp = strstr(req.path, "p=");
             if (pp) {
                 pp += 2;
@@ -289,6 +291,23 @@ void Webserver::_handleClient(EthernetClient& client) {
             // statistics — purely in-RAM, so this is the only way to
             // zero them short of a reboot.
             gDccHal.resetHBridgeFaultCounts();
+            _sendRedirect(client, "/?p=dcchal");
+            return;
+        }
+        if (_pathEquals(req.path, "/bridge")) {
+            // One H-bridge on/off by hand (DCC = 0, CDE = 2). Goes to
+            // DccHal (core0) through the CommandBus.
+            const char* bp = strstr(req.body, "b=");
+            const char* op = strstr(req.body, "on=");
+            if (bp && op) {
+                Command cmd{};
+                cmd.type     = CmdType::BRIDGE_SET;
+                cmd.sourceId = ModuleId::WEBSERVER;
+                cmd.address  = (uint16_t)atoi(bp + 2);
+                cmd.active   = atoi(op + 3) != 0;
+                if (cmd.address == 0 || cmd.address == 2)
+                    CommandBus::instance().dispatch(cmd);
+            }
             _sendRedirect(client, "/?p=dcchal");
             return;
         }
@@ -590,6 +609,8 @@ void Webserver::_handleCss(EthernetClient& c) {
 //  human-readable link labels are translated.
 // ─────────────────────────────────────────────────────────────
 void Webserver::_buildSidebar(EthernetClient& c, const char* active) {
+    c.print(F("<div class='ns'>Status</div>"));
+    _navItem(c, "status",   "Status",       active);
     c.print(F("<div class='ns'>System</div>"));
     _navItem(c, "fabriek",  "Factory Reset",active);
     _navItem(c, "systeem",  "System",       active);
@@ -645,11 +666,12 @@ void Webserver::_shellClose(EthernetClient& c) {
 //  Root — dispatches to the right panel based on ?p=
 //
 //  Compares `panel` against every known panel id and calls the
-//  matching handler; falls back to _panelInternet() (the network
-//  settings panel) if the id does not match anything recognised, or
-//  if the query parameter was absent entirely.
+//  matching handler; falls back to _panelStatus() (the read-only
+//  status overview, also the start page) if the id does not match
+//  anything recognised, or if the query parameter was absent entirely.
 // ─────────────────────────────────────────────────────────────
 void Webserver::_handleRoot(EthernetClient& c, const char* panel) {
+    if (strcmp(panel, "internet") == 0) { _panelInternet(c);  return; }
     if (strcmp(panel, "systeem")  == 0) { _panelSysteem(c);   return; }
     if (strcmp(panel, "usbserial") == 0) { _panelUsbSerial(c); return; }
     if (strcmp(panel, "lenzlan")  == 0) { _panelLenzLan(c);  return; }
@@ -667,7 +689,219 @@ void Webserver::_handleRoot(EthernetClient& c, const char* panel) {
     if (strcmp(panel, "loconet")  == 0) { _panelLoconet(c);  return; }
     if (strcmp(panel, "turnouts") == 0) { _panelTurnouts(c); return; }
     if (strcmp(panel, "feedback") == 0) { _panelFeedback(c); return; }
-    _panelInternet(c);  // default
+    _panelStatus(c);  // default / start page
+}
+
+// ─────────────────────────────────────────────────────────────
+//  Panel: Status — read-only overview, the start page
+//
+//  Display only: no form, nothing can be changed here. Shows
+//    - the command station itself (software version, hardware
+//      revision, uptime) — moved here from the System panel;
+//    - the Ethernet interface as it ACTUALLY runs now (read back from
+//      the W5500 via the Ethernet library, not the stored settings on
+//      the Internet panel): link, MAC, IP, netmask, gateway, DNS, and
+//      whether the address came from DHCP;
+//    - the connected network clients per protocol (LenzLAN,
+//      LocoNet-over-TCP, Z21);
+//    - the W5500's 8 hardware sockets: state, local port, what the
+//      port is used for, and the remote end of a TCP connection.
+//
+//  Everything here runs on core1, the only core that touches the
+//  W5500 — same reasoning as _logSockets().
+// ─────────────────────────────────────────────────────────────
+extern bool gEthernetUsesDhcp;   // LZ210.ino, set in setup1()
+
+// Prints a 6-byte MAC address as AA:BB:CC:DD:EE:FF.
+static void _printMac(EthernetClient& c, const uint8_t m[6]) {
+    char buf[18];
+    snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X",
+             m[0], m[1], m[2], m[3], m[4], m[5]);
+    c.print(buf);
+}
+
+// Readable text for a W5500 socket status register value (Sn_SR).
+const __FlashStringHelper* Webserver::_sockStateName(uint8_t sr) {
+    switch (sr) {
+        case 0x00: return F("free");
+        case 0x13: return F("init");
+        case 0x14: return F("listening");
+        case 0x15: return F("SYN sent");
+        case 0x16: return F("SYN received");
+        case 0x17: return F("connected");
+        case 0x18: return F("FIN wait");
+        case 0x1A: return F("closing");
+        case 0x1B: return F("TIME wait");
+        case 0x1C: return F("close wait");
+        case 0x1D: return F("last ACK");
+        case 0x22: return F("UDP");
+        default:   return nullptr;   // unknown: caller shows the raw value
+    }
+}
+
+// What a local port is used for, from the ports the modules were
+// configured with (same EEPROM keys and defaults as their begin()).
+const __FlashStringHelper* Webserver::_portService(uint16_t port, bool udp) {
+    if (udp) {
+        if (port == eepromStore().getUint16("z21.port", 21105)) return F("Z21");
+        if (port == 5353) return F("mDNS");
+        if (port == 68)   return F("DHCP client");
+        return F("UDP (other)");
+    }
+    if (port == _port)                                         return F("Web interface");
+    if (port == eepromStore().getUint16("lenz.port", 5550))    return F("LenzLAN");
+    if (port == eepromStore().getUint16("lntcp.port", LN_TCP_PORT_DEFAULT))
+                                                               return F("LocoNet-over-TCP");
+    if (port == eepromStore().getUint16("debug.tcp_log_port", TRACE_LOG_PORT_DEFAULT))
+                                                               return F("Debug log (TCP)");
+    return F("TCP (other)");
+}
+
+void Webserver::_panelStatus(EthernetClient& c) {
+    _shellOpen(c, "status", "Status");
+    c.print(F("<h2>Status</h2>"));
+
+    // ── Command station ──────────────────────────────────────
+    uint32_t up = millis() / 1000;
+    c.print(F("<fieldset><legend>Command station</legend><table>"
+              "<tr><td>Software version</td><td>LZ210 v"));
+    c.print(LZ210_FW_VERSION_STR);
+    c.print(F("</td></tr><tr><td>Hardware revision</td><td>v"));
+    c.print(LZ210_HW_REVISION);
+    c.print(F("</td></tr><tr><td>Uptime</td><td>"));
+    {
+        char buf[24];
+        snprintf(buf, sizeof(buf), "%lud %02lu:%02lu:%02lu",
+                 (unsigned long)(up / 86400), (unsigned long)((up / 3600) % 24),
+                 (unsigned long)((up / 60) % 60), (unsigned long)(up % 60));
+        c.print(buf);
+    }
+    c.print(F("</td></tr></table></fieldset>"));
+
+    // ── Ethernet interface (actual, not the stored settings) ─
+    uint8_t mac[6];
+    Ethernet.MACAddress(mac);
+    EthernetLinkStatus link = Ethernet.linkStatus();
+    c.print(F("<fieldset><legend>Ethernet interface</legend><table>"
+              "<tr><td>Link</td><td>"));
+    c.print(link == LinkON  ? F("<span class='on'>up</span>") :
+            link == LinkOFF ? F("<span class='err'>down</span>") : F("unknown"));
+    c.print(F("</td></tr><tr><td>MAC address</td><td>"));
+    _printMac(c, mac);
+    c.print(F("</td></tr><tr><td>IP address</td><td>"));
+    c.print(Ethernet.localIP());
+    c.print(F("</td></tr><tr><td>Netmask</td><td>"));
+    c.print(Ethernet.subnetMask());
+    c.print(F("</td></tr><tr><td>Gateway</td><td>"));
+    c.print(Ethernet.gatewayIP());
+    c.print(F("</td></tr><tr><td>DNS server</td><td>"));
+    c.print(Ethernet.dnsServerIP());
+    c.print(F("</td></tr><tr><td>Address obtained via</td><td>"));
+    if (gEthernetUsesDhcp)                          c.print(F("DHCP"));
+    else if (eepromStore().getBool("net.dhcp", true)) c.print(F("static (DHCP failed at startup)"));
+    else                                            c.print(F("static (DHCP off)"));
+    c.print(F("</td></tr><tr><td>mDNS name</td><td>"));
+    {
+        const char* hn = eepromStore().getString("net.hostname", "tmc-centrale");
+        if (!hn || !hn[0]) hn = "tmc-centrale";
+        _printEscaped(c, hn);
+    }
+    c.print(F(".local</td></tr></table>"
+              "<p class='hint'>Values as the network chip uses them right now. "
+              "To change them, see the Internet page (takes effect after a "
+              "restart).</p></fieldset>"));
+
+    // ── Connected clients, per protocol ──────────────────────
+    uint32_t now = millis();
+    bool any = false;
+    c.print(F("<fieldset><legend>Connected clients</legend><table>"
+              "<tr><th>Service</th><th>IP</th><th>Port</th><th>Activity</th></tr>"));
+    for (uint8_t i = 0; i < LENZ_LAN_MAX_CLIENTS; i++) {
+        const LenzClient& cl = gLenzLan.clientAt(i);
+        if (!cl.active) continue;
+        any = true;
+        c.print(F("<tr><td>LenzLAN</td><td>")); c.print(cl.ip);
+        c.print(F("</td><td>")); c.print(cl.port);
+        c.print(F("</td><td>last seen ")); c.print((now - cl.lastActMs) / 1000);
+        c.print(F(" s ago"));
+        if (cl.progMode) c.print(F(", prog mode"));
+        c.print(F("</td></tr>"));
+    }
+    for (uint8_t i = 0; i < LN_TCP_MAX_CLIENTS; i++) {
+        const LnTcpClient& cl = gLnTcp.clientAt(i);
+        if (!cl.active) continue;
+        any = true;
+        c.print(F("<tr><td>LocoNet-over-TCP</td><td>")); c.print(cl.ip);
+        c.print(F("</td><td>")); c.print(cl.port);
+        c.print(F("</td><td>connected ")); c.print((now - cl.connectedMs) / 1000);
+        c.print(F(" s, "));
+        c.print(cl.protocol == LnTcpProtocol::RAW   ? F("RAW")   :
+                cl.protocol == LnTcpProtocol::ASCII ? F("ASCII") : F("protocol unknown"));
+        c.print(F("</td></tr>"));
+    }
+    for (uint8_t i = 0; i < Z21_MAX_CLIENTS; i++) {
+        const Z21Client& cl = gZ21Lan.clientAt(i);
+        if (!cl.active) continue;
+        any = true;
+        c.print(F("<tr><td>Z21 (UDP)</td><td>")); c.print(cl.ip);
+        c.print(F("</td><td>")); c.print(cl.port);
+        c.print(F("</td><td>last seen ")); c.print((now - cl.lastSeenMs) / 1000);
+        c.print(F(" s ago</td></tr>"));
+    }
+    if (!any) c.print(F("<tr><td colspan='4'>None</td></tr>"));
+    c.print(F("</table></fieldset>"));
+
+    // ── W5500 hardware sockets ───────────────────────────────
+    uint8_t used = 0;
+    c.print(F("<fieldset><legend>Network sockets</legend><table>"
+              "<tr><th>#</th><th>State</th><th>Local port</th>"
+              "<th>Used for</th><th>Remote</th></tr>"));
+    for (uint8_t s = 0; s < MAX_SOCK_NUM; s++) {
+#ifdef SPI_ETHERNET_SETTINGS
+        SPI.beginTransaction(SPI_ETHERNET_SETTINGS);
+#endif
+        uint8_t  sr    = W5100.readSnSR(s);
+        uint16_t port  = W5100.readSnPORT(s);
+        uint8_t  rip[4] = {0, 0, 0, 0};
+        uint16_t rport = 0;
+        bool tcpPeer = (sr >= 0x15 && sr <= 0x1D);   // SYN .. LAST_ACK: has a remote end
+        if (tcpPeer) {
+            W5100.readSnDIPR(s, rip);
+            rport = W5100.readSnDPORT(s);
+        }
+#ifdef SPI_ETHERNET_SETTINGS
+        SPI.endTransaction();
+#endif
+        if (sr != 0x00) used++;
+        c.print(F("<tr><td>")); c.print(s);
+        c.print(F("</td><td"));
+        if (sr == 0x00) c.print(F(" class='nb'"));
+        else if (sr == 0x17) c.print(F(" class='on'"));
+        c.print(F(">"));
+        const __FlashStringHelper* st = _sockStateName(sr);
+        if (st) c.print(st);
+        else { char hx[8]; snprintf(hx, sizeof(hx), "? %02X", sr); c.print(hx); }
+        c.print(F("</td><td>"));
+        if (sr != 0x00) c.print(port);
+        c.print(F("</td><td>"));
+        if (sr != 0x00) c.print(_portService(port, sr == 0x22));
+        c.print(F("</td><td>"));
+        if (tcpPeer) {
+            c.print(IPAddress(rip[0], rip[1], rip[2], rip[3]));
+            c.print(F(":")); c.print(rport);
+        }
+        c.print(F("</td></tr>"));
+    }
+    c.print(F("</table><p class='hint'>"));
+    c.print(used); c.print(F(" of ")); c.print((unsigned)MAX_SOCK_NUM);
+    c.print(F(" sockets in use, "));
+    c.print((unsigned)MAX_SOCK_NUM - used);
+    c.print(F(" free. The socket that serves this page shows as a "
+              "connection on the web port; while it does, that port has no "
+              "listening socket.</p></fieldset>"));
+
+    _autoRefresh(c, eepromStore().getUint16("web.refresh_sec", 4));
+    _shellClose(c);
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -696,12 +930,7 @@ const __FlashStringHelper* Webserver::_cmdTypeName(CmdType t) {
 void Webserver::_panelSysteem(EthernetClient& c) {
     _shellOpen(c, "systeem", "System");
     c.print(F("<h2>System</h2>"));
-    c.print(F("<fieldset><legend>System Info</legend><table>"
-              "<tr><td>Software version</td><td>LZ210 v"));
-    c.print(LZ210_FW_VERSION_STR);
-    c.print(F("</td></tr><tr><td>Hardware revision</td><td>v"));
-    c.print(LZ210_HW_REVISION);
-    c.print(F("</td></tr></table></fieldset>"));
+    // Software version / hardware revision moved to the Status panel.
     c.print(F("<form method='POST' action='/config'>"
               "<input type='hidden' name='_p' value='systeem'>"));
     c.print(F("<fieldset><legend>Turnout wiring</legend>"
@@ -723,7 +952,31 @@ void Webserver::_panelSysteem(EthernetClient& c) {
               "power is switched off (and stays off). 0 = off. The trace log "
               "names the module core1 was in.</p>"));
     _printField(c, "sys.core1_stall_ms", "Cut track power when core1 stalls longer than (ms)");
-    c.print(F("</fieldset>"));
+    c.print(F("<p class='hint'>Network chip watchdog: every second the W5500 "
+              "is checked (version register, and whether it still has its IP "
+              "address). If it stops answering or has lost its configuration "
+              "— e.g. after an electrical disturbance from a short on the "
+              "layout — it gets a hardware reset and is set up again; clients "
+              "such as Rocrail reconnect, and LenzLAN clients that were "
+              "connected count as lost (see 'When a client is lost' on the "
+              "LenzLAN page).</p>"));
+    _printField(c, "net.wd_enable", "Network chip watchdog enabled");
+    c.print(F("<p class='hint'>Status: "));
+    if (!gNetGuard.active()) {
+        c.print(F("not active (no IP at boot)"));
+    } else {
+        c.print(F("link ")); c.print(gNetGuard.link() ? F("up") : F("DOWN"));
+        c.print(F(", checks ")); c.print(gNetGuard.checks());
+        c.print(F(", W5500 resets ")); c.print(gNetGuard.resets());
+        if (gNetGuard.resets()) {
+            c.print(F(" (last "));
+            c.print((millis() - gNetGuard.lastResetMs()) / 1000);
+            c.print(F(" s ago: "));
+            _printEscaped(c, gNetGuard.lastWhy());
+            c.print(F(")"));
+        }
+    }
+    c.print(F("</p></fieldset>"));
     c.print(F("<fieldset><legend>CDE Booster short-circuit response</legend>"
               "<p class='hint'>Sets how the LZ210 responds when a CDE booster"
               " detects a short circuit (E-signal held continuously low longer"
@@ -742,48 +995,40 @@ void Webserver::_panelSysteem(EthernetClient& c) {
     _printField(c, "sys.cde_grace_ms", "Startup grace period (ms)");
     c.print(F("</fieldset>"
               "<fieldset><legend>nFAULT guard (H-bridges)</legend>"
-              "<p class='hint'>Every H-bridge runs the state machine from the "
-              "hardware designer's nFAULT description; every step is in the "
-              "trace log. After the first nFAULT, further edges are ignored "
-              "for the ignore time. No new nFAULT within the watch time means "
-              "a micro short and nothing happens. A new nFAULT sends the "
-              "inrush pattern for the inrush time, then normal DCC resumes "
-              "and any nFAULT within the verify time cuts track power. "
-              "Defaults are the designer's values. In this version the SENSE "
-              "curve during inrush is only measured and logged (curve window "
-              "below); it does not yet influence the outcome.</p>"));
-    _printField(c, "nf.ignore_us",   "Ignore time after the first nFAULT (&micro;s)");
-    _printField(c, "nf.watch_ms",    "Watch time (ms)");
-    _printField(c, "nf.inrush_ms",   "Inrush time, from start to end of the pattern (ms)");
-    _printField(c, "nf.verify_ms",   "Verify time (ms)");
-    _printField(c, "nf.verify_edges", "nFAULT edges in verify that cut power (1 = designer's rule, 2 = tolerate one stray edge)");
-    _printField(c, "nf.skip_other",   "Skip inrush for an isolated pair of edges while running (0 = designer's rule, 1 = skip)");
-    _printField(c, "nf.inrush_itrip", "Inrush for ITRIP bursts while running (1 = designer's rule, 0 = no inrush; power-on and OCP keep it)");
-    _printField(c, "nf.itrip_max_ms", "...with 0: a chain of ITRIP bursts longer than this still starts an inrush (ms)");
-    _printField(c, "nf.pon_grace_ms", "...but not within this time after power-on (ms)");
-    _printField(c, "nf.burst_n",      "...and not for a cluster: this many pairs (max 8)");
-    _printField(c, "nf.burst_ms",     "...within this time (ms)");
-    _printField(c, "nf.meas_us",     "Inrush curve: window (&micro;s)");
+              "<p class='hint'>Every nFAULT (with IMODE quad-level 1 always an "
+              "overcurrent, OCP) starts the inrush pattern at once, from the "
+              "interrupt. DCC, SM and CDE share the same PH/EN signals, so the "
+              "inrush affects all three. Only the bridges in use react to their "
+              "nFAULT: SM only while programming, DCC otherwise, CDE only when "
+              "'CDE booster connected' is on. After the pattern, normal DCC must "
+              "run for the verify time without nFAULT; an nFAULT in that time "
+              "starts the next attempt, and after the last attempt it cuts "
+              "track power. The SENSE curve during the inrush is only "
+              "measured and logged (trace log).</p>"));
+    _printField(c, "nf.inrush_dur_ms", "Inrush duration per attempt (ms, 1-50)");
+    _printField(c, "nf.inrush_tries",  "Inrush attempts before a short (1-10)");
+    _printField(c, "nf.verify_ms",     "Verify time after an inrush (ms)");
+    _printField(c, "nf.curve_us",      "Inrush curve: window (&micro;s)");
+    _printField(c, "nf.dcc_short",     "On a short on the DCC bridge");
+    _printField(c, "nf.cde_short",     "On a short on the CDE bridge (nFAULT: between station and booster)");
     _printField(c, "nf.restart_ms",  "After a short: wait before restarting (ms)");
     _printField(c, "nf.restart_max", "Automatic restarts before staying off (0 = never)");
     c.print(F("</fieldset>"
-              "<fieldset><legend>Power estimate (DCC/SM)</legend>"
-              "<p class='hint'>Estimates the dissipation in the driver chip as "
-              "I&sup2; &times; RDS(on), averaged over time, from the highest "
-              "SENSE value of each millisecond, and only while the bridge is "
-              "in NORMAL. Track power is cut when the estimate stays above the "
-              "limit. SENSE mV per ampere = AIPROPI &times; R_IPROPI (DRV8874 "
-              "450 &micro;A/A, DRV8876 1000 &micro;A/A); the defaults are "
-              "calculated from the datasheet for 2.49 k&Omega; in parallel "
-              "with 3.3 k&Omega; &mdash; check them against what is actually "
-              "fitted.</p>"));
+              "<fieldset><legend>Current limit (DCC/SM)</legend>"
+              "<p class='hint'>Estimates the current through the driver chip "
+              "(RMS, averaged over time) from the highest SENSE value of each "
+              "millisecond, only while the guard is in NORMAL. Track power is "
+              "cut when it stays above the limit. Internally this is the heat "
+              "in the chip, I&sup2; &times; RDS(on) (DRV8874 200 m&Omega;, "
+              "DRV8876 700 m&Omega;). SENSE mV per ampere = AIPROPI &times; "
+              "R_IPROPI: DCC (DRV8874, 450 &micro;A/A) with 2.49 k&Omega; "
+              "parallel to 2 &times; 1 k&Omega; = 499, SM (DRV8876, "
+              "1000 &micro;A/A) with 2.49 k&Omega; = 2490.</p>"));
     _printField(c, "dcc.sense_mv_a", "DCC: SENSE mV per ampere");
-    _printField(c, "dcc.rds_mohm",   "DCC: RDS(on) (m&Omega;)");
-    _printField(c, "dcc.pwr_mw",     "DCC: power limit (mW)");
+    _printField(c, "dcc.max_ma",     "DCC: current limit (mA)");
     _printField(c, "dcc.pwr_shift",  "DCC: time constant (2^n ms)");
     _printField(c, "sm.sense_mv_a",  "SM: SENSE mV per ampere");
-    _printField(c, "sm.rds_mohm",    "SM: RDS(on) (m&Omega;)");
-    _printField(c, "sm.pwr_mw",      "SM: power limit (mW)");
+    _printField(c, "sm.max_ma",      "SM: current limit (mA)");
     _printField(c, "sm.pwr_shift",   "SM: time constant (2^n ms)");
     c.print(F("</fieldset>"
               "<button class='btn'>Save</button></form>"));
@@ -1076,7 +1321,7 @@ void Webserver::_panelWebIf(EthernetClient& c) {
     _printField(c, "web.port",   "HTTP port");
     c.print(F("</fieldset>"
               "<fieldset><legend>Auto-refresh</legend>"
-              "<p class='hint'>Applies to the Locomotives, Turnouts, "
+              "<p class='hint'>Applies to the Status, Locomotives, Turnouts, "
               "Feedback and LocoNet Slots panels — each reloads itself "
               "automatically at this interval so the tables stay live. "
               "Set to 0 to disable.</p>"));
@@ -1194,8 +1439,15 @@ void Webserver::_panelDccHal(EthernetClient& c) {
     c.print(F("<h2>DCC HAL</h2>"
               "<form method='POST' action='/config'>"
               "<input type='hidden' name='_p' value='dcchal'>"));
-    c.print(F("<fieldset><legend>DCC</legend>"));
-    _printField(c, "dcc.steps",   "Speed steps");
+    c.print(F("<fieldset><legend>DCC</legend>"
+              "<p class='hint'>Speed steps a loco starts with when the station "
+              "has not seen it yet: 14, 28 or 128 (any other value = 128). "
+              "Throttles such as the MultiMaus read this back when they "
+              "select a new loco. Driving a loco in another mode from a "
+              "throttle changes it for that loco only. Locos already in "
+              "the Locomotives table keep their mode (clear the table to "
+              "start over).</p>"));
+    _printField(c, "dcc.steps",   "Default speed steps (14 / 28 / 128)");
     _printField(c, "dcc.railcom", "RailCom");
     _printField(c, "dcc.shortma", "Short-circuit threshold (mA)");
     c.print(F("</fieldset><fieldset><legend>Turnout addressing</legend>"));
@@ -1250,120 +1502,128 @@ void Webserver::_panelDccHal(EthernetClient& c) {
               "onclick=\"return confirm('Reset all nFAULT counters?')\">"
               "Reset nFAULT counters</button></form>"));
 
-    c.print(F("<h3>nFAULT guard</h3>"
-              "<table><tr><th>Bridge</th><th>State</th><th>Episodes</th>"
-              "<th>Micro short</th><th>ITRIP</th><th>OCP</th><th>Other</th>"
-              "<th>Inrush runs</th><th>Verify ok</th><th>(with stray edge)</th><th>Pairs skipped</th><th>ITRIP skipped (escalated)</th><th>Shorts</th>"
-              "<th>Power mW (now / max / limit)</th><th>Last short</th></tr>"));
-    struct GuardRow { const char* name; const HBridgeGuard* g; const char* limitKey; };
-    GuardRow grows[] = {
-        { "DCC", &gDccHal.guardDcc(), "dcc.pwr_mw" },
-        { "SM",  &gDccHal.guardSm(),  "sm.pwr_mw"  },
-        { "CDE", &gDccHal.guardCde(), nullptr      },
-    };
-    for (auto& gr : grows) {
-        c.print(F("<tr><td>")); c.print(gr.name);
-        c.print(F("</td><td>")); c.print(gr.g->stateName());
-        c.print(F("</td><td>")); c.print(gr.g->episodes());
-        c.print(F("</td><td>")); c.print(gr.g->nMicro());
-        c.print(F("</td><td>")); c.print(gr.g->nItrip());
-        c.print(F("</td><td>")); c.print(gr.g->nOcp());
-        c.print(F("</td><td>")); c.print(gr.g->nOther());
-        c.print(F("</td><td>")); c.print(gr.g->inrushCount());
-        c.print(F("</td><td>")); c.print(gr.g->verifyOk());
-        c.print(F("</td><td>")); c.print(gr.g->verifyStray());
-        c.print(F("</td><td>")); c.print(gr.g->skippedPairs());
-        c.print(F("</td><td>")); c.print(gr.g->skippedItrip());
-        c.print(F(" (")); c.print(gr.g->itripEscalated()); c.print(F(")"));
-        c.print(F("</td><td>")); c.print(gr.g->shortCount());
+    const HBridgeGuard& g = gDccHal.guard();
+    c.print(F("<h3>nFAULT guard</h3><table><tr><th>State</th><th>Episodes</th>"
+              "<th>Inrush runs</th><th>Ok after inrush 1 / 2 / 3 / more</th>"
+              "<th>Shorts</th><th>Last short</th></tr><tr><td>"));
+    c.print(g.stateName());
+    if (g.state() == HBridgeGuard::State::Inrush || g.state() == HBridgeGuard::State::Verify) {
+        c.print(F(" (")); c.print((unsigned)g.attempt()); c.print(F("/"));
+        c.print((unsigned)g.maxTries()); c.print(F(")"));
+    }
+    c.print(F("</td><td>")); c.print(g.episodes());
+    c.print(F("</td><td>")); c.print(g.inrushRuns());
+    c.print(F("</td><td>"));
+    {
+        uint32_t more = 0;
+        for (uint8_t k = 4; k <= HBridgeGuard::MAX_TRIES; k++) more += g.okAfter(k);
+        c.print(g.okAfter(1)); c.print(F(" / ")); c.print(g.okAfter(2));
+        c.print(F(" / ")); c.print(g.okAfter(3)); c.print(F(" / ")); c.print(more);
+    }
+    c.print(F("</td><td>")); c.print(g.shortCount());
+    c.print(F("</td><td>")); _printEscaped(c, g.shortCount() ? g.lastReason() : "");
+    c.print(F("</td></tr></table><p class='hint'>Last episode: "));
+    _printEscaped(c, g.lastEpisode()[0] ? g.lastEpisode() : "-");
+    c.print(F("</p>"));
+
+    c.print(F("<table><tr><th>Bridge</th><th>Episodes started</th>"
+              "<th>nFAULT edges during inrush</th><th>nFAULT in verify</th>"
+              "<th>Shorts</th><th>nFAULT pulse length min / avg / max</th>"
+              "<th>Current mA (now / max / limit)</th></tr>"));
+    static const char* const kLimitKeys[HBridgeGuard::NB] = { "dcc.max_ma", "sm.max_ma", nullptr };
+    static const uint32_t    kLimitDef[HBridgeGuard::NB]  = { 3500, 1900, 0 };
+    for (uint8_t b = 0; b < HBridgeGuard::NB; b++) {
+        HBridgeGuard::BridgeView v = g.bridge(b);
+        c.print(F("<tr><td>")); c.print(v.name);
+        c.print(F("</td><td>")); c.print(v.episodes);
+        c.print(F("</td><td>")); c.print(v.inrushEdges);
+        c.print(F("</td><td>")); c.print(v.verifyEdges);
+        c.print(F("</td><td>")); c.print(v.shorts);
         c.print(F("</td><td>"));
-        if (gr.limitKey) {
-            c.print(gr.g->powerMw());
-            c.print(F(" / "));
-            c.print(gr.g->powerMaxMw());
-            c.print(F(" / "));
-            c.print(eepromStore().getUint32(gr.limitKey, 2500));
+        if (v.low.n) {
+            c.print(v.low.minUs); c.print(F(" / ")); c.print(v.low.avgUs());
+            c.print(F(" / ")); c.print(v.low.maxUs); c.print(F(" us ("));
+            c.print(v.low.n); c.print(F(")"));
         } else {
             c.print(F("-"));
         }
         c.print(F("</td><td>"));
-        c.print(gr.g->shortCount() ? gr.g->lastReason() : "");
+        if (kLimitKeys[b]) {
+            c.print(v.currentMa); c.print(F(" / ")); c.print(v.currentMaxMa);
+            c.print(F(" / ")); c.print(eepromStore().getUint32(kLimitKeys[b], kLimitDef[b]));
+        } else {
+            c.print(F("-"));
+        }
         c.print(F("</td></tr>"));
     }
     c.print(F("</table>"
-              "<p class='hint'>Episodes: nFAULT events that started the state "
-              "machine. Micro short / ITRIP / OCP / Other: how they were "
-              "classified, from the pattern of edges (statistics only). "
-              "Settings: see the System panel. The inrush SENSE curves are "
-              "in the trace log.</p>"));
+              "<p class='hint'>Episode: an nFAULT in NORMAL, which starts inrush 1; "
+              "the bridge whose nFAULT came first is credited. Ok after inrush n: "
+              "episodes that passed the verify time after the n-th inrush. Pulse "
+              "length: how long the chip held nFAULT low; with quad-level 1 every "
+              "nFAULT is an OCP, so about 2000 us is expected — anything much "
+              "shorter is worth a look. Settings: System panel. Inrush curves: "
+              "trace log.</p>"));
 
-    // nFAULT pulse lengths per classification — see hbridge_guard.h
-    c.print(F("<h3>nFAULT pulse length</h3>"
-              "<table><tr><th>Bridge</th>"
-              "<th>Micro short</th><th>ITRIP</th><th>OCP</th><th>Other</th>"
-              "<th>Last episode (pulse lengths in us)</th></tr>"));
-    for (auto& gr : grows) {
-        c.print(F("<tr><td>")); c.print(gr.name);
-        for (uint8_t k = 0; k < 4; k++) {
-            const HBridgeGuard::LowStats& ls = gr.g->lowStats(k);
-            c.print(F("</td><td>"));
-            if (ls.n) {
-                c.print(ls.minUs); c.print(F(" / "));
-                c.print(ls.avgUs()); c.print(F(" / "));
-                c.print(ls.maxUs); c.print(F(" us ("));
-                c.print(ls.n); c.print(F(")"));
-            } else {
-                c.print(F("-"));
-            }
-        }
-        c.print(F("</td><td>")); _printEscaped(c, gr.g->lastPulses());
-        c.print(F("</td></tr>"));
-    }
-    c.print(F("</table>"));
-
-    c.print(F("<p class='hint'>How long nFAULT stayed low per pulse, as min / avg / "
-              "max (number of pulses), for the pulses of each episode up to its "
-              "classification. This is how long the CHIP held nFAULT low, not how "
-              "long the short lasted: after an OCP the DRV8874 keeps nFAULT low "
-              "until its ~2 ms auto-retry however brief the cause, an ITRIP chop "
-              "lasts tens of us. So ~2000 us means the chip switched off (OCP), "
-              "tens of us means it only limited the current (ITRIP). Reset with "
-              "the nFAULT counters. Every episode's pulses are also in the trace "
-              "log.</p>"));
-
-    // Micro shorts in time
-    c.print(F("<h3>Micro shorts in time</h3>"
-              "<table><tr><th>Bridge</th><th>Micro shorts</th>"
+    // Episodes in time
+    c.print(F("<h3>Episodes in time</h3>"
+              "<table><tr><th>Bridge</th><th>Episodes</th>"
               "<th>Shortest gap between two</th>"
               "<th>Within 1 s of the previous</th>"
               "<th>Most within 1 s</th></tr>"));
-    for (auto& gr : grows) {
-        c.print(F("<tr><td>")); c.print(gr.name);
-        c.print(F("</td><td>")); c.print(gr.g->nMicro());
+    for (uint8_t b = 0; b < HBridgeGuard::NB; b++) {
+        HBridgeGuard::BridgeView v = g.bridge(b);
+        c.print(F("<tr><td>")); c.print(v.name);
+        c.print(F("</td><td>")); c.print(v.episodes);
         c.print(F("</td><td>"));
-        uint32_t gap = gr.g->microMinGapMs();
-        if (gap == 0) c.print(F("-"));
-        else if (gap < 10000) { c.print(gap); c.print(F(" ms")); }
-        else { c.print(gap / 1000); c.print(F(" s")); }
-        c.print(F("</td><td>")); c.print(gr.g->microFast());
-        c.print(F("</td><td>")); c.print((unsigned)gr.g->microBurstMax());
+        if (v.minGapMs == 0) c.print(F("-"));
+        else if (v.minGapMs < 10000) { c.print(v.minGapMs); c.print(F(" ms")); }
+        else { c.print(v.minGapMs / 1000); c.print(F(" s")); }
+        c.print(F("</td><td>")); c.print(v.fast);
+        c.print(F("</td><td>")); c.print((unsigned)v.burstMax);
         c.print(F("</td></tr>"));
     }
     c.print(F("</table>"
-              "<p class='hint'>Shortest gap: least time between two consecutive "
-              "micro shorts on that bridge. Within 1 s: how many came less than "
-              "1 s after the previous one. Most within 1 s: the largest burst. "
-              "A regular gap of many seconds is typically one loco hitting the "
-              "same spot every lap; bursts point at a bouncing wheel or a "
-              "loose contact. The trace log shows the time since the previous "
+              "<p class='hint'>A regular gap of many seconds is typically one loco "
+              "hitting the same spot every lap; bursts point at a bouncing wheel or "
+              "a loose contact. The trace log shows the time since the previous "
               "episode on every \"nFAULT, episode\" line. Reset with the nFAULT "
               "counters.</p>"));
 
-    c.print(F("<p class='hint'>Automatic restart after a short: "));
-    c.print(gDccHal.restartPending() ? F("pending") : F("none pending"));
-    c.print(F(", restarts used since the last manual power-on: "));
-    c.print((unsigned)gDccHal.restartCount());
-    c.print(F(".</p>"));
+    // H-bridges on/off (nSLEEP) and automatic restarts, per bridge.
+    c.print(F("<h3>H-bridges</h3><table><tr><th>Bridge</th><th>Active (nSLEEP)</th>"
+              "<th>Switched</th><th>Automatic restart</th><th>Restarts used</th>"
+              "<th></th></tr>"));
+    static const char* const kBrNames[3] = { "DCC", "SM", "CDE" };
+    for (uint8_t b = 0; b < 3; b++) {
+        c.print(F("<tr><td>")); c.print(kBrNames[b]);
+        c.print(F("</td><td>")); c.print(gDccHal.bridgeActive(b) ? F("active") : F("sleep"));
+        c.print(F("</td><td>"));
+        if (b == 1)                     c.print(F("only while programming"));
+        else if (b == 2 && !eepromStore().getBool("sys.cde_enable", true))
+                                        c.print(F("no CDE booster (System)"));
+        else                            c.print(gDccHal.bridgeOn(b) ? F("on") : F("OFF"));
+        c.print(F("</td><td>")); c.print(gDccHal.restartPending(b) ? F("pending") : F("-"));
+        c.print(F("</td><td>")); c.print((unsigned)gDccHal.restartCount(b));
+        c.print(F("</td><td>"));
+        if (b != 1) {
+            c.print(F("<form method='POST' action='/bridge' style='display:inline'>"
+                      "<input type='hidden' name='b' value='"));
+            c.print(b);
+            c.print(F("'><input type='hidden' name='on' value='"));
+            c.print(gDccHal.bridgeOn(b) ? 0 : 1);
+            c.print(F("'><button class='btn' type='submit'>"));
+            c.print(gDccHal.bridgeOn(b) ? F("Switch off") : F("Switch on"));
+            c.print(F("</button></form>"));
+        }
+        c.print(F("</td></tr>"));
+    }
+    c.print(F("</table><p class='hint'>A bridge that is not in use sleeps and "
+              "gives no nFAULT: SM only runs while programming (then DCC and CDE "
+              "sleep), CDE only with 'CDE booster connected'. A short switches "
+              "everything off, or only that bridge (System panel: 'On a short on "
+              "the ... bridge'). Every power-on switches DCC and CDE on again and "
+              "starts the restart counts over.</p>"));
     _shellClose(c);
 }
 
@@ -1603,6 +1863,21 @@ void Webserver::_panelLoconet(EthernetClient& c) {
         locoRepo().unlock();
     }
     c.print(F("</table>"));
+
+    // F9-F28 reporting in Uhlenbrock D4 format — see
+    // SlotServer::_echoExtFunctions().
+    c.print(F("<form method='POST' action='/config'>"
+              "<input type='hidden' name='_p' value='loconet'>"
+              "<fieldset><legend>Functions F9-F28</legend>"
+              "<p class='hint'>Throttles such as the Piko handheld set F9-F28 "
+              "with Uhlenbrock-style D4 messages; those are always accepted. "
+              "With this on, the LZ210 also sends a D4 message to the slot "
+              "when F9-F28 of that loco are changed elsewhere (Rocrail, "
+              "MultiMaus, Z21, a Fred via F9-F12), so such a throttle shows "
+              "the right state. Throttles that do not know D4 should ignore "
+              "it (a Fred does); switch this off if one does not.</p>"));
+    _printField(c, "ln.fn_ext_echo", "Report F9-F28 changes as D4");
+    c.print(F("</fieldset><button class='btn'>Save</button></form>"));
 
     // Dispatch — puts a loco address into the same "released, ready
     // to be picked up" state a genuine LocoNet dispatch (from an

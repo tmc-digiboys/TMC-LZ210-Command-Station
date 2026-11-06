@@ -5,14 +5,15 @@
 //  commands into DCC packets on the track (core0).
 //
 //  Pin assignments (configurable via constructor):
-//    GP2  (pinDcc)  — DCC signal output
-//    GP3  (pinDcc2) — DCC signal inverted (for H-bridge)
-//    GP4  (pinEn)   — Third, PIO-driven DCC output without RailCom,
+//    GPIO33 (pinPh)       — PH: the DCC signal (H-bridges in PH/EN mode)
+//    GPIO32 (pinEn)       — EN: bridge on/off, RailCom gap, inrush pulses
+//                           (the library needs EN = PH - 1)
+//    GPIO34 (pinRailSync) — Third, PIO-driven DCC output without RailCom,
 //                     used as RailSync for LocoNet boosters (via
 //                     enable_additional_DCC_output() in begin()). On
 //                     this hardware revision there is NO manual
 //                     H-bridge enable anymore (the H-bridge is driven
-//                     purely via GP2/GP3).
+//                     purely via PH/EN, GPIO33/32).
 //    GP5  (pinCde)  — CDE booster E-signal input (short-circuit
 //                     detection). Normally a square wave synchronised
 //                     with the DCC signal; on a short circuit the
@@ -55,7 +56,7 @@
 #include "hbridge_guard.h"
 #include "dcc_current_monitor.h"
 #include <DCCPacketScheduler_new.h>
-#include <DCCHardware.h>  // dccPacketEngine — enterInrushMode()/leaveInrushMode()/isInrushModeEnabled(), see HBridgeGuard
+#include <DCCHardware.h>  // dccPacketEngine — startInrushMode()/isInrushModeEnabled(), see HBridgeGuard
 
 // ADC-based CDE short-circuit detection. Superseded the earlier
 // digital (digitalRead()) approach entirely: the E-signal's voltage
@@ -173,13 +174,13 @@ constexpr uint32_t SERVICE_MODE_TIMEOUT_MS = 3000;
 
 class DccHal : public HardwareModule {
 public:
-    DccHal(uint8_t pinDcc  = HW_DCC_PIN,
-           uint8_t pinDcc2 = HW_DCC2_PIN,
-           uint8_t pinEn   = HW_DCC_RAILSYNC_PIN,
+    DccHal(uint8_t pinPh  = HW_DCC_PH_PIN,
+           uint8_t pinEn = HW_DCC_EN_PIN,
+           uint8_t pinRailSync   = HW_DCC_RAILSYNC_PIN,
            uint8_t pinCde  = HW_CDE_PIN)
         : HardwareModule("DccHal", ModuleId::DCC_HAL, ModuleCore::CORE0)
-        , _pinDcc(pinDcc), _pinDcc2(pinDcc2)
-        , _pinEn(pinEn)
+        , _pinPh(pinPh), _pinEn(pinEn)
+        , _pinRailSync(pinRailSync)
         , _pinCde(pinCde) {}
 
     // ── HardwareModule interface ───────────────────────────
@@ -193,7 +194,7 @@ public:
 
     void usedPins(const uint8_t*& pins, uint8_t& count) const override {
         static uint8_t p[13];
-        p[0]=_pinDcc; p[1]=_pinDcc2; p[2]=_pinEn; p[3]=_pinCde;
+        p[0]=_pinPh; p[1]=_pinEn; p[2]=_pinRailSync; p[3]=_pinCde;
         p[4]=HW_DCC_ACTIVE; p[5]=HW_CDE_ACTIVE; p[6]=HW_SM_ACTIVE;
         p[7]=HW_DCC_FAULT; p[8]=HW_SM_FAULT; p[9]=HW_CDE_FAULT;
         p[10]=HW_DCC_SENSE; p[11]=HW_SM_SENSE; p[12]=HW_CDE_SENSE;
@@ -245,20 +246,24 @@ public:
     const NFaultSource&  srcDcc()   const { return _srcDcc; }
     const NFaultSource&  srcSm()    const { return _srcSm;  }
     const NFaultSource&  srcCde()   const { return _srcCde; }
-    const HBridgeGuard&  guardDcc() const { return _guardDcc; }
-    const HBridgeGuard&  guardSm()  const { return _guardSm;  }
-    const HBridgeGuard&  guardCde() const { return _guardCde; }
+    // One guard for all three bridges: they share the PH/EN pins, so an
+    // inrush always affects all of them (see hbridge_guard.h).
+    const HBridgeGuard&  guard()    const { return _guard; }
 
     // Automatic restart bookkeeping, for the same status display.
-    uint8_t restartCount()   const { return _restartCount; }
-    bool    restartPending() const { return _restartPending; }
+    uint8_t restartCount(uint8_t b)   const { return _rs[b < 3 ? b : 0].count; }
+    bool    restartPending(uint8_t b) const { return _rs[b < 3 ? b : 0].pending; }
+    // DCC (0) / CDE (2) bridge switched on (not off by a short or the
+    // web interface), and whether its ACTIVE pin is actually high now.
+    bool    bridgeOn(uint8_t b)       const { return _bridgeOn[b < 3 ? b : 0]; }
+    bool    bridgeActive(uint8_t b)   const;
 
     // Resets all three bridges' nFAULT counters and guard statistics.
     // Web interface's "Reset nFAULT counters" button (H-bridge status
     // table) is the only caller. In-RAM only, by design.
     void resetHBridgeFaultCounts() {
         _srcDcc.resetCounts(); _srcSm.resetCounts(); _srcCde.resetCounts();
-        _guardDcc.resetStats(); _guardSm.resetStats(); _guardCde.resetStats();
+        _guard.resetStats();
     }
     const DccCurrentMonitor& senseDcc() const { return _senseDcc; }
     const DccCurrentMonitor& senseSm()  const { return _senseSm;  }
@@ -275,7 +280,7 @@ public:
 
 private:
     DCCPacketScheduler _dcc;
-    uint8_t _pinDcc, _pinDcc2, _pinEn, _pinCde;
+    uint8_t _pinPh, _pinEn, _pinRailSync, _pinCde;
     bool    _power  = false;
     bool    _initOk = false;
 
@@ -347,16 +352,17 @@ private:
     // Checks the CDE short-circuit flag and triggers power-off if set
     void _checkCdeShort();
 
-    // v2 hardware: drives HW_DCC_ACTIVE and HW_CDE_ACTIVE together —
-    // the two "normal operation" rail-power enable signals. Used both
-    // by setPower() (both follow overall track power) and by loop()'s
-    // service-mode transition handling (both get temporarily disabled
-    // while genuine service-mode programming is active — see loop()
-    // for the full reasoning). Deliberately does NOT touch
-    // HW_SM_ACTIVE, which follows a different lifecycle (tied only to
-    // setPower(), staying on throughout a service-mode session — see
-    // setPower()'s comment).
-    void _setMainOutputs(bool on);
+    // The ONE place the three nSLEEP/ACTIVE pins are driven (Rob & Aiko,
+    // Oct 2026). A bridge that is not in use sleeps — a sleeping DRV887x
+    // gives no nFAULT, so supply dips no longer show up on SM/CDE:
+    //   DCC_ACTIVE = power && !programming && DCC bridge on
+    //   CDE_ACTIVE = power && !programming && sys.cde_enable && CDE bridge on
+    //   SM_ACTIVE  = power && programming
+    // "Bridge on" (_bridgeOn) is switched off by a short (when only that
+    // bridge goes off) or by the web interface, and back on by a power-on.
+    void _applyOutputs();
+    // Bridges taking part in the nFAULT guard: exactly the active ones.
+    uint8_t _guardMask() const;
 
     // ISR trampolines for the three nFAULT pins — see nfault_source.h
     // for why edge capture is interrupt-driven. Static member
@@ -424,34 +430,47 @@ private:
     NFaultSource _srcDcc{HW_DCC_FAULT, "DCC"};
     NFaultSource _srcSm {HW_SM_FAULT,  "SM"};
     NFaultSource _srcCde{HW_CDE_FAULT, "CDE"};
-    HBridgeGuard _guardDcc;
-    HBridgeGuard _guardSm;
-    HBridgeGuard _guardCde;
+    HBridgeGuard _guard;
 
     // Guard parameters, rebuilt from EEPROM a few times per second
-    // (not on every loop() pass), per bridge.
-    HBridgeGuard::Params _gpDcc{}, _gpSm{}, _gpCde{};
+    // (not on every loop() pass); power estimate per bridge.
+    HBridgeGuard::Params      _gp{10, 3, 5000, 1000, 0x03};
+    HBridgeGuard::PowerParams _gpp[HBridgeGuard::NB]{};
     uint32_t             _gpRefreshMs = 0;
+    bool                 _cdeEnabled  = true;   // sys.cde_enable, refreshed with the params
     void _refreshGuardParams();
     void _updateGuards();
 
-    // Hooks the guards call. Static + a bridge index in ctx (0=DCC,
-    // 1=SM, 2=CDE) because the guard header does not know DccHal.
-    static void _guardEnterInrush(void* ctx);
-    static void _guardLeaveInrush(void* ctx);
-    static void _guardShort(void* ctx, const char* why);
+    // Hooks the guard calls (static: the guard header does not know
+    // DccHal). _guardStartInrush runs inside the nFAULT interrupt.
+    static void _guardStartInrush(void* ctx, uint16_t ms);
+    static bool _guardInrushRunning(void* ctx);
+    static void _guardShort(void* ctx, uint8_t bridge, const char* why);
     void _onGuardShort(uint8_t bridge, const char* why);
 
+    // DCC (0) and CDE (2) bridge on/off, independent of track power.
+    // SM (1) is not switched this way (it follows programming).
+    bool     _bridgeOn[3]     = { true, true, true };
     // Automatic restart after a guard SHORT (the designer's "wait 1s,
-    // then restart"). Limited to nf.restart_max attempts so a real
-    // short does not cycle forever; a manual power-on resets the count,
-    // as does 10s of uninterrupted running after a restart.
-    bool     _restartPending  = false;
-    uint32_t _restartAtMs     = 0;
-    uint8_t  _restartCount    = 0;
-    uint32_t _lastRestartMs   = 0;
+    // then restart"), PER BRIDGE (Rob): its own count, limited to
+    // nf.restart_max; a manual power-on resets the counts, as does 10s
+    // of uninterrupted running after a restart. fullOff: the short
+    // switched the whole station off (restart = power on), otherwise
+    // only that bridge (restart = that bridge on again).
+    struct BridgeRestart {
+        bool     pending = false;
+        bool     fullOff = false;
+        uint32_t atMs    = 0;
+        uint8_t  count   = 0;
+        uint32_t lastMs  = 0;
+    };
+    BridgeRestart _rs[3];
     bool     _autoRestarting  = false;   // true only inside _autoRestart()
-    void _autoRestart();
+    bool     _guardResume     = false;   // a bridge-only short: guard back to NORMAL after update()
+    void _scheduleRestart(uint8_t bridge, bool fullOff);
+    void _autoRestart(uint8_t bridge);
+    void _bridgeRestart(uint8_t bridge);
+    void _setBridge(uint8_t bridge, bool on);
 
     // v2 hardware: the three onboard H-bridges' analogue SENSE lines
     // — decoder ACK detection. See dcc_current_monitor.h for the full

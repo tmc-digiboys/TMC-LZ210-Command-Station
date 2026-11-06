@@ -99,6 +99,9 @@ enum class CmdType : uint8_t {
     // (Rocrail) is lost unexpectedly: its locos stop, locos driven from
     // a handheld (RS-485, LocoNet) carry on. See DccHal::_stopLocosOf().
     STOP_LOCOS_OF     = 0x23,
+    // Switch one H-bridge on/off (web interface): address = bridge
+    // (0 = DCC, 2 = CDE), active = on. See DccHal::_setBridge().
+    BRIDGE_SET        = 0x24,
     CV_READ           = 0x30,
     CV_WRITE          = 0x31,
     POM_WRITE         = 0x32,

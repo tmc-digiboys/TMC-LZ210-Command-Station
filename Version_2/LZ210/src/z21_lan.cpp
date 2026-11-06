@@ -66,6 +66,11 @@ namespace Z21Hdr {
 //  events published by other modules (power state, loco state,
 //  RS-Bus feedback) are translated into Z21 broadcasts.
 // ─────────────────────────────────────────────────────────────
+void Z21Lan::reopenUdp() {
+    _udp.stop();
+    _udp.begin(eepromStore().getUint16("z21.port", Z21_PORT));
+}
+
 void Z21Lan::begin() {
     uint16_t port = eepromStore().getUint16("z21.port", Z21_PORT);
     _udp.begin(port);
@@ -1141,7 +1146,8 @@ void Z21Lan::_buildSystemState(uint8_t* buf, uint16_t& len) {
 // ─────────────────────────────────────────────────────────────
 // _buildLocoInfo() — looks up the given loco address in the
 // LocoRepository (falling back to a dummy entry with forward=true,
-// stepMode=4, and the requested address if it is not found), encodes
+// the default step mode ("dcc.steps"), and the requested address if
+// it is not found), encodes
 // its address, step mode, speed+direction and function bits, and
 // wraps the result as a Z21 LAN_X reply via _buildXBusReply().
 //
@@ -1164,7 +1170,8 @@ void Z21Lan::_buildSystemState(uint8_t* buf, uint16_t& len) {
 // ─────────────────────────────────────────────────────────────
 void Z21Lan::_buildLocoInfo(uint8_t* buf, uint16_t& len, uint16_t addr) {
     const LocoBase* loco = locoRepo().find(addr);
-    LocoBase dummy{}; dummy.address = addr; dummy.forward = true; dummy.stepMode = 4;
+    LocoBase dummy{}; dummy.address = addr; dummy.forward = true;
+    dummy.stepMode = LocoRepository::defaultStepMode();   // "dcc.steps"
     const LocoBase& l = loco ? *loco : dummy;
     XnFrame xf;
     uint8_t ah, al; XpressNetHandler::encodeAddr(l.address, ah, al);

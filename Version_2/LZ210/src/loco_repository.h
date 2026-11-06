@@ -100,6 +100,14 @@ struct LocoBase {
         uint8_t  id2;            // Throttle ID high byte
         uint32_t lastActivityMs; // Timestamp of last throttle activity
         bool     dirty;          // True if SlotServer needs to send SL_RD_DATA
+        // F9-F28 as last put on / seen on LocoNet in the Uhlenbrock
+        // "D4 20" format (bit n = Fn, same layout as `functions`).
+        // SlotServer::process100ms() compares `functions` against it
+        // and sends a D4 20 group message for every group that differs
+        // — see SlotServer::_echoExtFunctions(). Zero on creation (the
+        // memset in LocoRepository), so a throttle that claims a loco
+        // whose F9+ are already on is told so.
+        uint32_t fnOnBus;
     } ln;
 };
 
@@ -154,7 +162,13 @@ public:
 
     // Returns the existing slot for address, or allocates a new one.
     // Returns nullptr if the repository is full (LOCO_REPO_SIZE).
+    // A new loco gets the default step mode (defaultStepMode()).
     LocoBase* findOrCreate(uint16_t address);
+
+    // Step mode for a loco the station has not seen yet, from the
+    // "dcc.steps" setting (DCC HAL page): 14 -> 0, 28 -> 2, anything
+    // else -> 4 (128), in LocoBase::stepMode's encoding.
+    static uint8_t defaultStepMode();
 
     // Marks both speed and function dirty — full DCC packet resend
     void markDirty(uint16_t address);

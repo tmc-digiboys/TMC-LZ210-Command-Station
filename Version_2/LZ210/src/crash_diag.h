@@ -54,6 +54,7 @@ enum Stage : uint8_t {
     ST_CMDBUS        = 6,   // CommandBus::poll()
     ST_LEDS          = 7,   // gLeds.loop()
     ST_LOOP_END      = 8,   // iteration finished
+    ST_NETGUARD      = 9,   // NetGuard (W5500 watchdog)
 };
 
 enum Flag : uint32_t {
@@ -78,6 +79,7 @@ inline const char* stageName(uint8_t s) {
         case ST_CMDBUS:       return "CommandBus.poll";
         case ST_LEDS:         return "LEDs";
         case ST_LOOP_END:     return "loop end";
+        case ST_NETGUARD:     return "NetGuard (W5500 check/reset)";
         default:              return "-";
     }
 }

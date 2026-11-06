@@ -13,6 +13,7 @@
 #include "loconet_module.h"    // gLocoNet.slotServer() — see the registerHandler() call below
 #include "xpressnet_handler.h"  // for gCentrale.shortCircuit
 #include "trace_log.h"
+#include "eeprom_store.h"       // eepromStore() — "ln.fn_ext_echo"
 #include <Arduino.h>
 #include <cstring>
 
@@ -56,6 +57,13 @@ SlotServer::SlotServer(LocoNetDispatcher& dispatcher,
     // used by other devices such as the FREMO Fred. See _handleLocoF9F12()
     // below for the full note.
     dispatcher.onPacket(0xA3,             [this,&dispatcher](const LnMsg* p){ traceLog().logBytes(TraceLevel::DEBUG, TraceSource::LNET, "RX", p->data, p->length()); _handleLocoF9F12  (dispatcher,p); });
+    // 0xD4 0x20: F5-F28 in groups (Uhlenbrock Intellibox II style, used
+    // by e.g. the Piko handheld). Also not in the Digitrax PE spec —
+    // see _handleUhliFun()'s block comment.
+    dispatcher.onPacket(0xD4,             [this,&dispatcher](const LnMsg* p){ traceLog().logBytes(TraceLevel::DEBUG, TraceSource::LNET, "RX", p->data, p->length()); _handleUhliFun    (dispatcher,p); });
+    // OPC_IMM_PACKET: raw DCC packet — Rocrail's way of sending F9-F28
+    // (see _handleImmPacket()).
+    dispatcher.onPacket(OPC_IMM_PACKET,   [this,&dispatcher](const LnMsg* p){ traceLog().logBytes(TraceLevel::DEBUG, TraceSource::LNET, "RX", p->data, p->length()); _handleImmPacket  (dispatcher,p); });
     dispatcher.onPacket(OPC_GPOFF,        [this,&dispatcher](const LnMsg* p){ traceLog().logBytes(TraceLevel::DEBUG, TraceSource::LNET, "RX", p->data, p->length()); _handleGpOff      (dispatcher,p); });
     dispatcher.onPacket(OPC_IDLE,         [this,&dispatcher](const LnMsg* p){ traceLog().logBytes(TraceLevel::DEBUG, TraceSource::LNET, "RX", p->data, p->length()); _handleIdle       (dispatcher,p); });
 
@@ -90,16 +98,16 @@ SlotServer::SlotServer(LocoNetDispatcher& dispatcher,
 // ═══════════════════════════════════════════════════════════════
 
 // _queueMsg() — appends one message to the ring-style TX queue.
-// Silently drops the message if the queue is already full (the next
-// write index would collide with _txHead) rather than blocking or
-// overwriting an existing entry.
-void SlotServer::_queueMsg(const LnMsg& msg)
+// Drops the message if the queue is already full (the next write
+// index would collide with _txHead) rather than blocking or
+// overwriting an existing entry, and returns false in that case.
+bool SlotServer::_queueMsg(const LnMsg& msg)
 {
     uint8_t next = (_txTail + 1) % LN_TX_QUEUE_SIZE;
-    if (next != _txHead) {  // not full
-        _txQueue[_txTail] = msg;
-        _txTail = next;
-    }
+    if (next == _txHead) return false;  // full
+    _txQueue[_txTail] = msg;
+    _txTail = next;
+    return true;
 }
 
 // _flushQueue() — attempts to send every currently queued message, in
@@ -165,6 +173,8 @@ void SlotServer::process(LocoNetDispatcher& dispatcher)
 void SlotServer::process100ms(LocoNetDispatcher& dispatcher)
 {
     uint32_t now = millis();
+    // Read once per pass, outside the lock (see _echoExtFunctions()).
+    bool extEcho = eepromStore().getBool("ln.fn_ext_echo", true);
     if (!_repo.lockWrite(500)) return;
     for (uint8_t i = 0; i < _repo.count(); i++) {
         LocoBase* l = const_cast<LocoBase*>(_repo.at(i));
@@ -174,7 +184,11 @@ void SlotServer::process100ms(LocoNetDispatcher& dispatcher)
         if ((now - l->ln.lastActivityMs) > LN_SLOT_TIMEOUT_MS) {
             l->ln.stat  = LN_STAT_IDLE;
             l->ln.dirty = true;
+            continue;
         }
+        // F9-F28 changed by someone else (Rocrail, MultiMaus, Z21,
+        // a Fred via A3, ...): tell the LocoNet throttle in D4 format.
+        if (extEcho) _echoExtFunctions(l);
     }
     _repo.unlock();
     process(dispatcher);
@@ -628,9 +642,9 @@ void SlotServer::_handleSlotStat1(LocoNetDispatcher& dispatcher,
 // ═══════════════════════════════════════════════════════════════
 
 // _handleLocoSpd() — under the repository write lock, looks up the
-// loco assigned to the given slot; if found AND its slot is currently
-// IN_USE (i.e. genuinely claimed by a throttle, not just idle/common),
-// applies the new speed via _writeSpeed() and publishes a LOCO_STATE
+// loco assigned to the given slot; if _slotForUpdate() accepts it
+// (IN_USE, or IDLE after a timeout — then made IN_USE again; not
+// COMMON/FREE), applies the new speed via _writeSpeed() and publishes a LOCO_STATE
 // event so other protocol modules (XpressNet/LAN/Z21) can inform
 // their own clients of the change.
 //
@@ -646,8 +660,8 @@ void SlotServer::_handleLocoSpd(LocoNetDispatcher& /*dispatcher*/,
     uint8_t slot = pkt->lsp.slot;
 
     if (!_repo.lockWrite(500)) return;
-    LocoBase* loco = _repo.findBySlot(slot);
-    if (loco && loco->ln.stat == LN_STAT_IN_USE) {
+    LocoBase* loco = _slotForUpdate(slot);
+    if (loco) {
         _writeSpeed(loco, pkt->lsp.spd);
         _publishLocoEvent(loco);
     }
@@ -659,7 +673,8 @@ void SlotServer::_handleLocoSpd(LocoNetDispatcher& /*dispatcher*/,
 // ═══════════════════════════════════════════════════════════════
 
 // _handleLocoDirf() — same guard pattern as _handleLocoSpd(): only
-// acts if the slot is found and currently IN_USE. Applies the new
+// acts if _slotForUpdate() accepts the slot (IN_USE, or IDLE which is
+// then reactivated). Applies the new
 // direction/F0-F4 state via _writeDirf() and publishes a LOCO_STATE
 // event.
 void SlotServer::_handleLocoDirf(LocoNetDispatcher& /*dispatcher*/,
@@ -667,8 +682,8 @@ void SlotServer::_handleLocoDirf(LocoNetDispatcher& /*dispatcher*/,
 {
     uint8_t slot = pkt->ldf.slot;
     if (!_repo.lockWrite(500)) return;
-    LocoBase* loco = _repo.findBySlot(slot);
-    if (loco && loco->ln.stat == LN_STAT_IN_USE) {
+    LocoBase* loco = _slotForUpdate(slot);
+    if (loco) {
         _writeDirf(loco, pkt->ldf.dirf);
         _publishLocoEvent(loco);
     }
@@ -679,16 +694,16 @@ void SlotServer::_handleLocoDirf(LocoNetDispatcher& /*dispatcher*/,
 //  OPC_LOCO_SND (0xA2) — throttle sets F5-F8 (sound functions)
 // ═══════════════════════════════════════════════════════════════
 
-// _handleLocoSnd() — same guard pattern again: only acts if the slot
-// is found and currently IN_USE. Applies the new F5-F8 state via
+// _handleLocoSnd() — same guard pattern again: only acts if
+// _slotForUpdate() accepts the slot. Applies the new F5-F8 state via
 // _writeSnd() and publishes a LOCO_STATE event.
 void SlotServer::_handleLocoSnd(LocoNetDispatcher& /*dispatcher*/,
                                   const LnMsg* pkt)
 {
     uint8_t slot = pkt->ls.slot;
     if (!_repo.lockWrite(500)) return;
-    LocoBase* loco = _repo.findBySlot(slot);
-    if (loco && loco->ln.stat == LN_STAT_IN_USE) {
+    LocoBase* loco = _slotForUpdate(slot);
+    if (loco) {
         _writeSnd(loco, pkt->ls.snd);
         _publishLocoEvent(loco);
     }
@@ -1276,10 +1291,14 @@ void SlotServer::_sendLack(LocoNetDispatcher& /*dispatcher*/,
 //  other opcode this SlotServer handles.
 // ═══════════════════════════════════════════════════════════════
 
+// Note: deliberately does NOT update ln.fnOnBus — a Fred's F9-F12
+// change is then also reported in D4 format by _echoExtFunctions(),
+// so a Piko (which uses D4, not A3) on the same loco sees it too.
+//
 // _handleLocoF9F12() — an Uhlenbrock/Intellibox-style extension
 // opcode (also used by Fred throttles) for setting functions F9-F12,
 // which are not covered by the standard OPC_LOCO_SND (F5-F8) message.
-// Same IN_USE guard as the other loco-update handlers. Clears the
+// Same slot check as the other loco-update handlers (_slotForUpdate()). Clears the
 // existing F9-F12 bits (bits 9-12 of the function bitmap) and rebuilds
 // them from the message's func byte, refreshes the slot's last-
 // activity timestamp, marks both DCC and LocoNet dirty, and publishes
@@ -1291,8 +1310,8 @@ void SlotServer::_handleLocoF9F12(LocoNetDispatcher& /*dispatcher*/,
     uint8_t func = pkt->data[2];
 
     if (!_repo.lockWrite(500)) return;
-    LocoBase* loco = _repo.findBySlot(slot);
-    if (loco && loco->ln.stat == LN_STAT_IN_USE) {
+    LocoBase* loco = _slotForUpdate(slot);
+    if (loco) {
         uint32_t fn = loco->functions & ~0x1E00; // clear F9-F12 (bits 9-12)
         if (func & 0x01) fn |= (1UL << 9);   // F9
         if (func & 0x02) fn |= (1UL << 10);  // F10
@@ -1307,8 +1326,252 @@ void SlotServer::_handleLocoF9F12(LocoNetDispatcher& /*dispatcher*/,
 }
 
 // ═══════════════════════════════════════════════════════════════
+//  0xD4 0x20 — Uhlenbrock extended functions (F5-F28)
+//
+//  Like 0xA3 above, NOT part of the Digitrax LocoNet(r) Personal Use
+//  Edition 1.0 — an Uhlenbrock (Intellibox II) extension, also sent by
+//  e.g. the Piko handheld (Rob, Nov 2026, log with every function key
+//  toggled). Six bytes:
+//
+//      D4 20 <slot> <group> <data> <chk>
+//
+//      group 07: data bits 0-6 = F5-F11
+//      group 05: data bit 4 = F12, bit 5 = F20, bit 6 = F28
+//      group 08: data bits 0-6 = F13-F19
+//      group 09: data bits 0-6 = F21-F27
+//
+//  Each message carries the WHOLE group as the sending throttle knows
+//  it (not a single key), so the group's bits are replaced, not
+//  toggled. Group 07 therefore also sets F5-F8 — the same bits
+//  OPC_LOCO_SND (A2) carries.
+//
+//  Other first data bytes than 0x20, and other groups, are left alone
+//  (logged at DEBUG only).
+// ═══════════════════════════════════════════════════════════════
+
+// Function bits (layout of LocoBase::functions) per D4 group. The
+// *_TRIG masks are the bits a change in which makes _echoExtFunctions()
+// send that group: group 07 only for F9-F11, because F5-F8 already
+// reach every throttle as A2.
+static constexpr uint32_t UHLI_G07_BITS = 0x7FUL << 5;                     // F5-F11
+static constexpr uint32_t UHLI_G07_TRIG = 0x07UL << 9;                     // F9-F11
+static constexpr uint32_t UHLI_G05_BITS = (1UL << 12) | (1UL << 20) | (1UL << 28);
+static constexpr uint32_t UHLI_G08_BITS = 0x7FUL << 13;                    // F13-F19
+static constexpr uint32_t UHLI_G09_BITS = 0x7FUL << 21;                    // F21-F27
+
+// Builds one D4 20 message.
+static LnMsg _uhliFunMsg(uint8_t slot, uint8_t group, uint8_t data)
+{
+    LnMsg m;
+    memset(&m, 0, sizeof(m));
+    m.data[0] = 0xD4;
+    m.data[1] = 0x20;
+    m.data[2] = slot & 0x7F;
+    m.data[3] = group;
+    m.data[4] = data & 0x7F;
+    writeChecksum(m);
+    return m;
+}
+
+// _handleUhliFun() — same slot check as the other loco-update
+// handlers (_slotForUpdate()). Replaces the group's bits in the function bitmap, records
+// them in ln.fnOnBus (so _echoExtFunctions() does not send the
+// throttle's own state straight back), marks the loco dirty for DCC
+// and the other protocols, and publishes a LOCO_STATE event.
+void SlotServer::_handleUhliFun(LocoNetDispatcher& /*dispatcher*/,
+                                 const LnMsg* pkt)
+{
+    if (pkt->data[1] != 0x20) return;           // other D4 uses: not ours
+    uint8_t slot  = pkt->data[2];
+    uint8_t group = pkt->data[3];
+    uint8_t d     = pkt->data[4];
+
+    uint32_t mask, bits;
+    switch (group) {
+        case 0x07: mask = UHLI_G07_BITS; bits = (uint32_t)(d & 0x7F) << 5;  break;
+        case 0x05: mask = UHLI_G05_BITS;
+                   bits = ((d & 0x10) ? (1UL << 12) : 0)
+                        | ((d & 0x20) ? (1UL << 20) : 0)
+                        | ((d & 0x40) ? (1UL << 28) : 0);                break;
+        case 0x08: mask = UHLI_G08_BITS; bits = (uint32_t)(d & 0x7F) << 13; break;
+        case 0x09: mask = UHLI_G09_BITS; bits = (uint32_t)(d & 0x7F) << 21; break;
+        default:
+            traceLog().logf(TraceLevel::DEBUG, TraceSource::LNET,
+                            "D4 20: unknown group 0x%02X ignored", group);
+            return;
+    }
+
+    if (!_repo.lockWrite(500)) return;
+    LocoBase* loco = _slotForUpdate(slot);
+    if (loco) {
+        loco->functions         = (loco->functions & ~mask) | bits;
+        loco->ln.fnOnBus        = (loco->ln.fnOnBus & ~mask) | bits;
+        loco->ln.lastActivityMs = millis();
+        _markBothDirty(loco);
+        _publishLocoEvent(loco);
+    }
+    _repo.unlock();
+}
+
+// _echoExtFunctions() — called from process100ms() for every IN_USE
+// slot (when "ln.fn_ext_echo" is on). For each D4 group whose F9-F28
+// bits differ from what LocoNet last saw (ln.fnOnBus), queues the
+// group's full current state as D4 20, so an Uhlenbrock-style
+// throttle (Piko) shows a change made elsewhere: Rocrail, a MultiMaus,
+// Z21, or a Fred using A3. fnOnBus is only updated for a group that
+// was actually queued — a full TX queue retries on the next pass.
+//
+// Throttles that do not know D4 (e.g. Fred) should simply ignore it;
+// "ln.fn_ext_echo" (LocoNet Slots page) switches this off if one
+// turns out not to.
+void SlotServer::_echoExtFunctions(LocoBase* loco)
+{
+    uint32_t fn   = loco->functions;
+    uint32_t diff = fn ^ loco->ln.fnOnBus;
+    if (!(diff & (UHLI_G07_TRIG | UHLI_G05_BITS | UHLI_G08_BITS | UHLI_G09_BITS)))
+        return;
+    uint8_t slot = loco->ln.slot;
+
+    if (diff & UHLI_G07_TRIG) {
+        if (_queueMsg(_uhliFunMsg(slot, 0x07, (uint8_t)((fn >> 5) & 0x7F))))
+            loco->ln.fnOnBus = (loco->ln.fnOnBus & ~UHLI_G07_BITS) | (fn & UHLI_G07_BITS);
+    }
+    if (diff & UHLI_G05_BITS) {
+        uint8_t d = (uint8_t)((((fn >> 12) & 1) << 4) |
+                              (((fn >> 20) & 1) << 5) |
+                              (((fn >> 28) & 1) << 6));
+        if (_queueMsg(_uhliFunMsg(slot, 0x05, d)))
+            loco->ln.fnOnBus = (loco->ln.fnOnBus & ~UHLI_G05_BITS) | (fn & UHLI_G05_BITS);
+    }
+    if (diff & UHLI_G08_BITS) {
+        if (_queueMsg(_uhliFunMsg(slot, 0x08, (uint8_t)((fn >> 13) & 0x7F))))
+            loco->ln.fnOnBus = (loco->ln.fnOnBus & ~UHLI_G08_BITS) | (fn & UHLI_G08_BITS);
+    }
+    if (diff & UHLI_G09_BITS) {
+        if (_queueMsg(_uhliFunMsg(slot, 0x09, (uint8_t)((fn >> 21) & 0x7F))))
+            loco->ln.fnOnBus = (loco->ln.fnOnBus & ~UHLI_G09_BITS) | (fn & UHLI_G09_BITS);
+    }
+}
+
+
+// ═══════════════════════════════════════════════════════════════
+//  OPC_IMM_PACKET (0xED) — raw DCC packet from a LocoNet device
+//
+//      ED 0B 7F <reps> <dhi> <im1> <im2> <im3> <im4> <im5> <chk>
+//
+//  reps bits 6-4 = number of DCC bytes (2..5, no DCC checksum),
+//  bits 2-0 = repeat count; dhi bit n = bit 7 of im(n+1).
+//
+//  Rocrail (LocoNet-over-TCP) sends F9-F28 this way, e.g. for loco
+//  1932 (Rob, Nov 2026):  ED 0B 7F 34 07 47 0C 29 ..  = C7 8C A9
+//  (F9-F12: F9) and  ED 0B 7F 44 07 47 0C 5E 10 .. = C7 8C DE 10
+//  (F13-F20: F17). Before this handler the LZ210 ignored 0xED, so
+//  nothing above F8 from Rocrail reached the loco.
+//
+//  Only multi-function (loco) FUNCTION packets are taken over: they
+//  are decoded into the repository — same as a D4/A2 — so DCC
+//  refresh, XpressNet/LAN, Z21 and the D4 report to a Piko all follow
+//  from the normal dirty path. ln.fnOnBus is deliberately NOT updated,
+//  so the change is reported to a D4 throttle on the same loco.
+//
+//  Anything else (POM, accessory, speed, ...) is NOT put on the rails
+//  — logged at DEBUG. The DCC library has no ready call to send an
+//  arbitrary packet; that would need its own investigation.
+// ═══════════════════════════════════════════════════════════════
+void SlotServer::_handleImmPacket(LocoNetDispatcher& /*dispatcher*/,
+                                   const LnMsg* pkt)
+{
+    if (pkt->data[1] != 0x0B || pkt->data[2] != 0x7F) return;
+    uint8_t len = (pkt->data[3] >> 4) & 0x07;
+    if (len < 2 || len > 5) return;
+    uint8_t dhi = pkt->data[4];
+    uint8_t im[5];
+    for (uint8_t i = 0; i < 5; i++)
+        im[i] = (pkt->data[5 + i] & 0x7F) | (((dhi >> i) & 1) << 7);
+
+    // Address: 1..127 short, 0xC0..0xE7 + next byte long (RCN-211).
+    uint16_t addr; uint8_t idx;
+    if (im[0] >= 1 && im[0] <= 127)          { addr = im[0]; idx = 1; }
+    else if (im[0] >= 0xC0 && im[0] <= 0xE7) { addr = ((uint16_t)(im[0] & 0x3F) << 8) | im[1]; idx = 2; }
+    else {
+        traceLog().logf(TraceLevel::DEBUG, TraceSource::LNET,
+                        "IMM: not a loco packet (0x%02X), ignored", im[0]);
+        return;
+    }
+    if (idx >= len) return;
+    uint8_t ins = im[idx];
+
+    uint32_t mask, bits;
+    if ((ins & 0xE0) == 0x80) {                  // 100D DDDD: F0 (bit4), F1-F4
+        mask = 0x1FUL;
+        bits = ((ins & 0x10) ? 1UL : 0) | ((uint32_t)(ins & 0x0F) << 1);
+    } else if ((ins & 0xF0) == 0xB0) {           // 1011 DDDD: F5-F8
+        mask = 0x0FUL << 5;  bits = (uint32_t)(ins & 0x0F) << 5;
+    } else if ((ins & 0xF0) == 0xA0) {           // 1010 DDDD: F9-F12
+        mask = 0x0FUL << 9;  bits = (uint32_t)(ins & 0x0F) << 9;
+    } else if ((ins == 0xDE || ins == 0xDF) && idx + 1 < len) {
+        uint8_t d = im[idx + 1];                 // DE: F13-F20, DF: F21-F28
+        uint8_t sh = (ins == 0xDE) ? 13 : 21;
+        mask = 0xFFUL << sh; bits = (uint32_t)d << sh;
+    } else {
+        traceLog().logf(TraceLevel::DEBUG, TraceSource::LNET,
+                        "IMM: loco %u instruction 0x%02X not handled", addr, ins);
+        return;
+    }
+
+    if (!_repo.lockWrite(500)) return;
+    LocoBase* loco = _repo.findOrCreate(addr);
+    if (loco) {
+        loco->functions = (loco->functions & ~mask) | bits;
+        if (loco->ln.slot != LN_NO_SLOT) loco->ln.lastActivityMs = millis();
+        _markBothDirty(loco);
+        _publishLocoEvent(loco);
+    }
+    _repo.unlock();
+}
+
+// ═══════════════════════════════════════════════════════════════
 //  Repository write helpers
 // ═══════════════════════════════════════════════════════════════
+
+// ─────────────────────────────────────────────────────────────
+//  _slotForUpdate() — slot check shared by the speed/function
+//  handlers (A0, A1, A2, A3, D4)
+//
+//  process100ms() demotes an IN_USE slot to IDLE after
+//  LN_SLOT_TIMEOUT_MS without throttle activity. Before (Rob, Nov
+//  2026), every handler then ignored that throttle completely — it
+//  still believes it holds the slot (a Piko left alone for 2 minutes,
+//  then a key press: nothing happened on the loco, only after a reset
+//  of the Piko). Unnoticed with Rocrail on LocoNet-over-TCP, which
+//  reads the throttle's A1 straight off the bus.
+//
+//  Now a speed/function message on an IDLE slot is taken as the
+//  throttle still using it: the slot goes back to IN_USE and the
+//  message is executed, as with a Digitrax station. No SL_RD_DATA is
+//  sent for this (the throttle already has the slot; the "dirty"
+//  broadcast is for slot-lifecycle changes — see _markBothDirty()).
+//  A COMMON (dispatched) or FREE slot is still ignored.
+//
+//  Taking over by another throttle is unaffected: _assignSlot() sets
+//  the slot IDLE and the new throttle's NULL MOVE makes it IN_USE
+//  regardless of who sent the last command.
+// ─────────────────────────────────────────────────────────────
+LocoBase* SlotServer::_slotForUpdate(uint8_t slot)
+{
+    LocoBase* loco = _repo.findBySlot(slot);
+    if (!loco) return nullptr;
+    if (loco->ln.stat == LN_STAT_IN_USE) return loco;
+    if (loco->ln.stat == LN_STAT_IDLE) {
+        loco->ln.stat           = LN_STAT_IN_USE;
+        loco->ln.lastActivityMs = millis();
+        traceLog().logf(TraceLevel::INFO, TraceSource::LNET,
+                        "slot %u (loco %u) IDLE -> IN_USE: throttle active again",
+                        slot, loco->address);
+        return loco;
+    }
+    return nullptr;
+}
 
 // _writeSpeed() — stores the new speed (already in this codebase's
 // canonical 0-127 range, regardless of step mode) into the loco

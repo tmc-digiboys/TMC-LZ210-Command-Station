@@ -138,8 +138,28 @@ private:
     uint8_t _txHead = 0;
     uint8_t _txTail = 0;
 
-    // Enqueue a message for transmission
-    void _queueMsg(const LnMsg& msg);
+    // Enqueue a message for transmission. Returns false if the queue
+    // was full and the message was dropped.
+    bool _queueMsg(const LnMsg& msg);
+
+    // Uhlenbrock "D4 20" extended functions (F9-F28) — see the block
+    // comment above _handleUhliFun() in slot_server.cpp.
+    void _handleUhliFun(LocoNetDispatcher&, const LnMsg*);  // 0xD4 0x20 — set a function group
+    // Sends a D4 20 message for every function group of `loco` whose
+    // F9-F28 bits differ from loco->ln.fnOnBus, and updates fnOnBus for
+    // each group actually queued. Caller holds the repository write lock.
+    void _echoExtFunctions(LocoBase* loco);
+
+    // OPC_IMM_PACKET (0xED) — a raw DCC packet from a LocoNet device
+    // (Rocrail sends F9-F28 this way). Function packets are decoded
+    // into the repository; see the block comment in slot_server.cpp.
+    void _handleImmPacket(LocoNetDispatcher&, const LnMsg*);
+
+    // Loco in `slot` that a speed/function message may update: IN_USE,
+    // or IDLE (purged after LN_SLOT_TIMEOUT_MS of silence), which is
+    // then made IN_USE again. nullptr otherwise. Caller holds the
+    // repository write lock. See the block comment in slot_server.cpp.
+    LocoBase* _slotForUpdate(uint8_t slot);
 
     // Flush all queued messages to the LocoNet bus
     void _flushQueue(LocoNetDispatcher& dispatcher);

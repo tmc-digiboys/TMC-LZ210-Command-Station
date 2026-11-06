@@ -629,6 +629,14 @@ void XpressNetRs485::_processSlaveReply(uint8_t addr,
 // ─────────────────────────────────────────────────────────────
 void XpressNetRs485::enqueueBroadcast(const uint8_t* data, uint8_t len) {
     if (!len || len > XN_BC_MAX_LEN) return;
+    // Skip a frame that is identical to one still pending: sending the
+    // same broadcast twice in a row adds nothing. Mainly for 61 01,
+    // which handlePowerOn() now queues itself AND the EventBus chain
+    // may queue again on a genuine OFF->ON transition.
+    for (int i = 0; i < XN_BC_QUEUE_SIZE; i++) {
+        if (_bcQueue[i].pending && _bcQueue[i].len == len &&
+            memcmp(_bcQueue[i].data, data, len) == 0) return;
+    }
     for (int i = 0; i < XN_BC_QUEUE_SIZE; i++) {
         if (!_bcQueue[i].pending) {
             memcpy(_bcQueue[i].data, data, len);

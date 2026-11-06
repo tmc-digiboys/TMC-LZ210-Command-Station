@@ -118,12 +118,23 @@
 #include <EthernetBonjour.h>
 #include "hardware/watchdog.h"
 #include "src/crash_diag.h"
+#include "src/net_guard.h"
 
 // Fallback MAC address and IP, used only if the corresponding
 // EEPROM-stored values ("net.mac"/"net.ip") are missing or invalid —
 // see _loadNetworkConfig() and setup1() below.
 static byte      mac[]    = { 0xDE, 0xAD, 0xBE, 0xEF, 0xFE, 0xED };
 static IPAddress staticIp(192, 168, 0, 200);
+
+// W5500 watchdog (core1) — see src/net_guard.h.
+NetGuard gNetGuard;
+
+// After a W5500 hardware reset: reopen the UDP users. The TCP servers
+// re-listen by themselves (Ethernet library, on their next accept()).
+static void _netReopen(const char* hostname) {
+    if (hostname && hostname[0]) EthernetBonjour.begin(hostname);   // keeps its service records
+    if (eepromStore().getBool("z21.enable", true)) gZ21Lan.reopenUdp();
+}
 
 // gCore0Ready — set true at the very end of setup() (core0), after
 // every module has been registered and had begin() called on it, and
@@ -691,6 +702,8 @@ void setup1() {
     traceSerial.println("setup1 Started\r\n");
     while (!gCore0Ready) delay(10);
 
+    // Clean start for the W5500 (its RESET pin, GP20, was unused before).
+    NetGuard::hardwareReset();
     Ethernet.init(HW_ETH_CS_PIN);
     byte storedMac[6];
     _loadNetworkConfig(storedMac);
@@ -730,9 +743,11 @@ void setup1() {
     Ethernet.setRetransmissionTimeout(200);
     Ethernet.setRetransmissionCount(2);
 
+    const char* hostname = eepromStore().getString("net.hostname", "tmc-centrale");
+    if (hostname == nullptr || strlen(hostname) == 0) hostname = "tmc-centrale";
+    gNetGuard.begin(storedMac, Ethernet.localIP() != IPAddress(0,0,0,0) ? hostname : "");
+
     if (Ethernet.localIP() != IPAddress(0,0,0,0)) {
-        const char* hostname = eepromStore().getString("net.hostname", "tmc-centrale");
-        if (hostname == nullptr || strlen(hostname) == 0) hostname = "tmc-centrale";
         EthernetBonjour.begin(hostname);
         // Advertise the Z21 service only when Z21 is actually running.
         if (eepromStore().getBool("z21.enable", true))
@@ -777,6 +792,8 @@ void loop1() {
     CrashDiag::crumb(1, CrashDiag::ST_BONJOUR);
     EthernetBonjour.run();
     registry().loopCore1();
+    CrashDiag::crumb(1, CrashDiag::ST_NETGUARD);
+    gNetGuard.loop(eepromStore().getBool("net.wd_enable", true), _netReopen);
     CrashDiag::crumb(1, CrashDiag::ST_LOOP_END);
     gCore1Running = true;   // arms core0's stall check (_checkCore1Stall)
 
@@ -890,6 +907,10 @@ void _registerDefaultParams() {
         "Track power off",
         nullptr
     };
+    // W5500 watchdog (src/net_guard.h): check the network chip every
+    // second, hardware-reset and re-initialise it when it stops answering
+    // or has lost its configuration.
+    store.registerBool  ("net.wd_enable", true, ModuleId::LENZ_LAN);
     store.registerEnum("xn.lan_lost_action", ModuleId::LENZ_LAN, 1, kLanLostOpts);
     store.registerBool  ("z21.enable",   true,  ModuleId::Z21_LAN);   // boot only, see lenz.enable
     store.registerUint16("z21.port",     21105, ModuleId::Z21_LAN);
@@ -996,62 +1017,53 @@ void _registerDefaultParams() {
     // full rationale. Default false: keep the last-known state,
     // matching this project's original (pre-configurable) behaviour.
     store.registerBool  ("rsbus.clear_on_power", false, ModuleId::RS_BUS_HAL);
-    // nFAULT guard — one state machine per H-bridge, see
-    // hbridge_guard.h. Replaced ~37 settings spread over four
-    // mechanisms (retry count/window, continuous low, inrush bursts
-    // and SENSE gates, duty cycle, power). The defaults are the
-    // hardware designer's own values (nFault.md and its state diagram):
-    //   ignore  — after the first nFAULT, ignore edges this long
-    //   watch   — then watch this long; no new nFAULT = micro short
-    //   inrush  — total time from enterInrushMode() to leaving it
-    //             (the pattern only appears once the packet in flight
-    //             is done, ~13ms, and needs >=20ms on the track)
-    //   verify  — normal DCC again; any nFAULT in this time = SHORT
-    //   meas    — inrush SENSE curve window (measured and logged only)
-    store.registerUint32("nf.ignore_us",   1500, ModuleId::DCC_HAL);
-    store.registerUint32("nf.watch_ms",    20,   ModuleId::DCC_HAL);
-    store.registerUint32("nf.inrush_ms",   35,   ModuleId::DCC_HAL);
-    store.registerUint32("nf.verify_ms",   5,    ModuleId::DCC_HAL);
-    // Edges inside VERIFY that make a SHORT. 1 = the designer's rule (any
-    // single nFAULT). 2 tolerates one stray edge — a healthy loco showed
-    // false shorts from a lone micro short landing in the 5ms window
-    // (see hbridge_guard.h). Test with 2, then settle it with the designer.
-    store.registerUint8 ("nf.verify_edges", 1,   ModuleId::DCC_HAL);
-    // Skip the inrush for an isolated PAIR of single nFAULT edges while the
-    // layout is running (see hbridge_guard.h, Params::skipOther). 0 = the
-    // designer's rule. The other three only matter when it is 1.
-    store.registerUint8 ("nf.skip_other",    0,    ModuleId::DCC_HAL);
-    // Inrush for ITRIP-class faults while running (see Params::skipItrip).
-    // 1 = designer's rule (default), 0 = no inrush for ITRIP bursts, except
-    // at power-on and when the chain lasts longer than nf.itrip_max_ms.
-    store.registerUint8 ("nf.inrush_itrip",  1,    ModuleId::DCC_HAL);
-    store.registerUint32("nf.itrip_max_ms",  50,   ModuleId::DCC_HAL);
-    store.registerUint8 ("nf.burst_n",       4,    ModuleId::DCC_HAL);
-    store.registerUint32("nf.pon_grace_ms",  3000, ModuleId::DCC_HAL);
-    store.registerUint32("nf.burst_ms",      250,  ModuleId::DCC_HAL);
-    store.registerUint32("nf.meas_us",     2000, ModuleId::DCC_HAL);
+    // nFAULT guard — see hbridge_guard.h. Since library v1.2.1 (PH/EN,
+    // IMODE quad-level 1) every nFAULT is an OCP and starts an inrush
+    // straight from the nFAULT interrupt, for all three bridges (they
+    // share PH/EN). All of these are for fine-tuning on the layout:
+    //   inrush_dur_ms — pattern duration per attempt (1..50, library max 50)
+    //   inrush_tries  — inrush attempts per episode before SHORT (1..10)
+    //   verify_ms     — quiet time after an inrush; nFAULT in it = next attempt
+    //   curve_us      — SENSE curve window during inrush (logged only)
+    // New key names on purpose (was nf.inrush_ms 35 / nf.meas_us 2000):
+    // the meaning changed, and a stored old value must not carry over.
+    // The removed nf.ignore_us/watch_ms/verify_edges/skip_other/
+    // inrush_itrip/itrip_max_ms/burst_n/pon_grace_ms/burst_ms/inrush_ms/
+    // meas_us are simply ignored if still in the stored settings.
+    store.registerUint32("nf.inrush_dur_ms", 10,   ModuleId::DCC_HAL);
+    store.registerUint8 ("nf.inrush_tries",  3,    ModuleId::DCC_HAL);
+    store.registerUint32("nf.verify_ms",     5,    ModuleId::DCC_HAL);
+    store.registerUint32("nf.curve_us",      1000, ModuleId::DCC_HAL);
     // After a SHORT: wait, then switch the track on again, at most
     // restart_max times (0 = never automatically). A manual power-on
     // starts the count over.
+    // Response to a short on the DCC / CDE H-bridge (Rob & Aiko, Oct
+    // 2026). 1 = only that bridge off, and only while the other one keeps
+    // running; otherwise (and always with 0) everything off as before.
+    static const char* const kShortOpts[] = {
+        "Everything off (track power off, clients are told)",
+        "Only this bridge off, if the other bridge keeps running",
+        nullptr
+    };
+    store.registerEnum("nf.dcc_short", ModuleId::DCC_HAL, 0, kShortOpts);
+    store.registerEnum("nf.cde_short", ModuleId::DCC_HAL, 0, kShortOpts);
     store.registerUint32("nf.restart_ms",  1000, ModuleId::DCC_HAL);
     store.registerUint8 ("nf.restart_max", 3,    ModuleId::DCC_HAL);
-    // Power estimate (I^2 x RDS(on), time-averaged), DCC and SM only.
-    // sense_mv_a = SENSE millivolts per ampere = AIPROPI x R_IPROPI:
-    //   DCC (DRV8874, 450uA/A)  with 2.49k || (1k + 1k) = 1.109k -> ~499
-    //   SM  (DRV8876, 1000uA/A) with only the module's 2.49k     -> ~2490
-    // CHECK THESE AGAINST WHAT IS ACTUALLY FITTED — they are a
-    // calculation from the datasheet, not a measurement.
-    // rds_mohm: DRV8874 200 mOhm, DRV8876 700 mOhm (HS+LS).
-    // pwr_mw: trip level. The designer writes both "~3A" (1.8W in a
-    // DRV8874) and "2.5-3W" for the same limit; 2500 is a starting
-    // value to settle with him. pwr_shift: time constant, 2^n ms.
+    // Current limit, DCC and SM only (Rob & Aiko, Oct 2026: in mA
+    // instead of mW). Internally the time-averaged I^2 x RDS(on) of the
+    // chip; the limit is the RMS current that may not be exceeded.
+    //   sense_mv_a = SENSE millivolts per ampere = AIPROPI x R_IPROPI:
+    //     DCC (DRV8874, 450uA/A)  with 2.49k || (1k + 1k) = 1.109k -> ~499
+    //     SM  (DRV8876, 1000uA/A) with only the module's 2.49k     -> ~2490
+    //   max_ma: 3500 (DCC) / 1900 (SM) = the former 2500 mW limit with
+    //     RDS(on) 200 / 700 mOhm (now fixed per chip in DccHal).
+    //   pwr_shift: averaging time constant, 2^n ms.
+    // The old dcc/sm .rds_mohm and .pwr_mw keys are ignored if stored.
     store.registerUint32("dcc.sense_mv_a", 499,  ModuleId::DCC_HAL);
-    store.registerUint32("dcc.rds_mohm",   200,  ModuleId::DCC_HAL);
-    store.registerUint32("dcc.pwr_mw",     2500, ModuleId::DCC_HAL);
+    store.registerUint32("dcc.max_ma",     3500, ModuleId::DCC_HAL);
     store.registerUint8 ("dcc.pwr_shift",  7,    ModuleId::DCC_HAL);
     store.registerUint32("sm.sense_mv_a",  2490, ModuleId::DCC_HAL);
-    store.registerUint32("sm.rds_mohm",    700,  ModuleId::DCC_HAL);
-    store.registerUint32("sm.pwr_mw",      2500, ModuleId::DCC_HAL);
+    store.registerUint32("sm.max_ma",      1900, ModuleId::DCC_HAL);
     store.registerUint8 ("sm.pwr_shift",   7,    ModuleId::DCC_HAL);
     // USB (LenzUsb, native USB CDC — XpressNet-over-USB, e.g. for
     // Rocrail) and debug/trace UART (Serial2) serial port settings —
@@ -1078,6 +1090,11 @@ void _registerDefaultParams() {
     // this project's convention for optional protocol endpoints (see
     // ln_tcp.h for the full design). Rob's own suggestion, requested
     // to be independently switchable from LocoNet's physical bus.
+    // LocoNet: report F9-F28 changes made elsewhere (Rocrail, XpressNet,
+    // Z21, a Fred via A3) to the LocoNet throttle holding the slot, as
+    // Uhlenbrock "D4 20" messages (Piko handheld). Read live by
+    // SlotServer::process100ms() — see SlotServer::_echoExtFunctions().
+    store.registerBool  ("ln.fn_ext_echo", true, ModuleId::LOCONET_HAL);
     store.registerBool  ("lntcp.enable", false, ModuleId::LN_TCP);
     store.registerUint16("lntcp.port",   LN_TCP_PORT_DEFAULT, ModuleId::LN_TCP);
     // TraceLog — off by default (a debug facility, not a normal

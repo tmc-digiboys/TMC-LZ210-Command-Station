@@ -54,7 +54,9 @@ public:
 
     // ── ISR side ──────────────────────────────────────────────
     // Minimal and ISR-safe: micros(), digitalRead(), a ring push.
-    void isrEdge() {
+    // Returns true for a falling edge (nFAULT went low) — the caller then
+    // starts the inrush (HBridgeGuard::isrFault()).
+    bool isrEdge() {
         uint32_t now = micros();
         bool low = digitalRead(_pin) == LOW;
         if (low) {
@@ -71,22 +73,23 @@ public:
             _fallUs = now;
             _rawCount++;
             uint8_t next = (uint8_t)((_head + 1) % RING);
-            if (next == _tail) { _dropped++; return; }  // consumer not keeping up
+            if (next == _tail) { _dropped++; return true; }  // consumer not keeping up
             _ring[_head] = now;
             _head = next;
-            return;
+            return true;
         }
         // High while we already thought it was high: a whole low pulse
         // came and went within the interrupt latency. Its start time is
         // unknown, so record nothing (previously this was misread as a
         // rising edge with a bogus length since some older fall). The
         // edge pattern the guard sees is unchanged by this.
-        if (!_isLow) return;
+        if (!_isLow) return false;
         _isLow = false;
         // Rising edge: the low period just ended. Duty statistic, and
         // the pulse itself (fall time + how long nFAULT was low) for
         // HBridgeGuard's per-episode pulse log.
         pushPulse(_fallUs, now - _fallUs);
+        return false;
     }
 
     void pushPulse(uint32_t fallUs, uint32_t lowUs) {
@@ -124,6 +127,8 @@ public:
     // Discard everything queued — used while track power is off and
     // at power-on, so stale edges never reach the state machine.
     void clear() { _tail = _head; _pTail = _pHead; }
+    // Only the falling edges; completed pulses stay for the statistics.
+    void clearFalls() { _tail = _head; }
 
     // ── statistics ────────────────────────────────────────────
     uint32_t rawCount() const { return _rawCount; }

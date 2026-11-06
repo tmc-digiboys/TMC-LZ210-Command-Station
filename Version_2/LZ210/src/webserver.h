@@ -19,7 +19,7 @@
 //    Maximum WEB_MAX_CLIENTS simultaneous connections.
 //
 //  URL structure:
-//    GET  /?p=<panel>  → configuration/status page
+//    GET  /?p=<panel>  → configuration/status page (no ?p= → Status panel)
 //    POST /config      → save EepromStore parameter values
 //    POST /reset       → reset all parameters to defaults
 //    POST /fabriek     → factory reset (requires bevestig=1 checkbox)
@@ -193,9 +193,15 @@ private:
     // _panelSysteem()'s CommandBus drop log (see command_bus.h).
     static const __FlashStringHelper* _cmdTypeName(CmdType t);
 
+    // _panelStatus() helpers: readable W5500 socket state (nullptr for
+    // an unknown Sn_SR value) and what a local port is used for.
+    static const __FlashStringHelper* _sockStateName(uint8_t sr);
+    const __FlashStringHelper* _portService(uint16_t port, bool udp);
+
     // ── Configuration panel handlers ──────────────────────
     // Each panel renders a section of the configuration page.
 
+    void _panelStatus   (EthernetClient& c);  // Status (start page, read-only): version, Ethernet, clients, sockets
     void _panelSysteem  (EthernetClient& c);  // System: CDE short-circuit response etc.
     void _panelUsbSerial(EthernetClient& c);  // USB / Serial: usb.*/dbg.* port settings
     void _panelInternet (EthernetClient& c);  // Network: IP, MAC, hostname, DHCP

@@ -155,7 +155,7 @@ bool XpressNetHandler::queryLoco(uint16_t addr, LocoBase& out) {
     memset(&out, 0, sizeof(LocoBase));
     out.address   = addr;
     out.forward   = true;
-    out.stepMode  = 4;  // DCC128
+    out.stepMode  = LocoRepository::defaultStepMode();  // "dcc.steps"
     return false;
 }
 
@@ -205,15 +205,23 @@ uint8_t XpressNetHandler::buildError(uint8_t* buf, uint8_t errCode) {
 // buildlocoinfo - Builds the loc information response
 // ─────────────────────────────────────────────────────────────
 uint8_t XpressNetHandler::buildLocoInfo(uint8_t* buf, const LocoBase& l) {
-    // XpressNet E4 steps/avail byte (bits 1-0): 00=14-step, 01=28-step, 10=128-step
-    // bit7=0 free, bit7=1 occupied by another device
-    // Intern stepMode: 0=14-step, 2=28-step, 4=128-step
+    // XpressNet E4 identification byte 0000 BFFF (Lenz XpressNet
+    // V3.6): FFF = 000 14 steps, 001 27 steps, 010 28 steps,
+    // 100 128 steps; B = operated by another device.
+    // Intern stepMode: 0=14-step, 2=28-step, 4=128-step — the same
+    // numbers, so no translation table needed.
+    //
+    // FIX (Rob, Nov 2026): this used to send 0/1/2. A MultiMaus set to
+    // 28 steps then read back "27 steps" and fell back to 14; set to
+    // 128 it read back "28" and switched to that — locos ended up in
+    // 14 steps, where the (equally broken) DCC 14-step encoding made
+    // them crawl. Same values as handleLocoQueryMM() and Z21 use.
     uint8_t xnStep;
     uint8_t nemSpeed;
     switch (l.stepMode) {
         case 0:  xnStep = 0; nemSpeed = canonicalToNem(l.speed, 0); break;                  // 14 steps
-        case 2:  xnStep = 1; nemSpeed = xn28Shuffle(canonicalToNem(l.speed, 2)); break;     // 28 ststeps
-        default: xnStep = 2; nemSpeed = l.speed & 0x7F;               break;                // 128 steps (intern 4)
+        case 2:  xnStep = 2; nemSpeed = xn28Shuffle(canonicalToNem(l.speed, 2)); break;     // 28 steps
+        default: xnStep = 4; nemSpeed = l.speed & 0x7F;               break;                // 128 steps (intern 4)
     }
     uint8_t spdDir = (l.forward ? 0x80 : 0x00) | (nemSpeed & 0x7F);
     uint32_t fn    = l.functions;
@@ -557,25 +565,32 @@ XNHandleResult XpressNetHandler::handleNumConn(uint8_t* r, uint8_t& l) {
 //                 Sends a command to the DccHal module to switch
 //                 the DCC signal to power-on.
 //
-//                 Always sends a direct 0x61/01/60 reply to the
-//                 REQUESTING client, regardless of whether the power
-//                 state actually changes. This is deliberate: DccHal's
-//                 notifyRailpower()/EventBus path only broadcasts to
-//                 ALL clients on a genuine OFF→ON transition (it is
-//                 deduplicated to avoid flooding — see dcc_hal.cpp).
-//                 Without this direct reply, a client that is already
-//                 out of sync (e.g. it connected while the station was
-//                 already on, or missed an earlier broadcast) would
-//                 send a power-on command and get NO confirmation at
-//                 all if the station happened to already be on,
-//                 leaving that client stuck showing "power off"
-//                 indefinitely. Sending a direct reply here — instead
-//                 of relying purely on the broadcast path — guarantees
-//                 the requesting client always gets an authoritative
-//                 answer. Other, already-in-sync clients are
-//                 unaffected: they only additionally hear about it via
-//                 the (still deduplicated) broadcast if the state
-//                 genuinely changes, so no flood is reintroduced.
+//                 ALWAYS broadcasts 0x61 0x01 0x60 ("normal operation
+//                 resumed") itself, on every Resume (21 81), whether or
+//                 not the track power state actually changes — the
+//                 same as the Lenz LZ100. No direct (addressed) reply.
+//
+//                 Why not rely on DccHal's notifyRailpower() ->
+//                 EventBus -> broadcast chain alone (as before): both
+//                 the DCCInterfaceMaster-TMC library (setpower():
+//                 `if (railpower != state)`) and notifyRailpower()
+//                 (sLastRailpowerState) only report a GENUINE
+//                 transition. If the rails are already ON, a Resume
+//                 produces no event and therefore no 61 01 at all.
+//                 Exactly that left the MultiMaus hanging after a CV
+//                 write (Rob, Oct 2026): the library ends the service
+//                 mode session itself with setpower(ON) at ProgEnde —
+//                 the 61 01 goes out then, while the MultiMaus is still
+//                 in its programming screen and ignores it. When the
+//                 user leaves that screen the MultiMaus sends 21 81,
+//                 the rails are already ON, nothing is broadcast, and
+//                 it repeats 21 81 every ~340 ms forever.
+//
+//                 On a genuine OFF->ON transition the EventBus chain
+//                 may queue a second 61 01; XpressNetRs485::
+//                 enqueueBroadcast() skips it if an identical frame is
+//                 still pending, and a second one after a flush is
+//                 harmless.
 // ─────────────────────────────────────────────────────────────
 XNHandleResult XpressNetHandler::handlePowerOn(uint8_t* r, uint8_t& l) {
     // reset relevant command station flags
@@ -593,11 +608,14 @@ XNHandleResult XpressNetHandler::handlePowerOn(uint8_t* r, uint8_t& l) {
     // waiting a long time to resume after a STOP, while DCC-EX sends
     // only the broadcast (its own reply here uses a broadcast-style
     // call byte, address field 0, not an addressed reply to the
-    // polled slave) and its LH100 proceeds within milliseconds. The
-    // broadcast itself is already handled via DccHal's own
-    // notifyRailpower() -> EventBus -> XpressNetRs485::_onEvent()
-    // chain (see that function's own comment), triggered by the
-    // CommandBus dispatch above — nothing else to send here.
+    // polled slave) and its LH100 proceeds within milliseconds.
+    //
+    // The broadcast is queued HERE, unconditionally — see this
+    // function's header comment for why the notifyRailpower() ->
+    // EventBus chain alone is not enough. BROADCAST_ONLY makes
+    // XpressNetRs485 flush it immediately, within the requesting
+    // device's response window.
+    broadcastPowerOn();
     l = 0;
     return XNHandleResult::BROADCAST_ONLY;
 }
