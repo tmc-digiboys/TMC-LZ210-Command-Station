@@ -1265,16 +1265,19 @@ XNHandleResult XpressNetHandler::handleSwitchQuery(const uint8_t* in, uint8_t il
     // after its own command (Rob, Oct 2026). Now:
     //   - RS-Bus module seen at this address -> feedback answer, as before
     //   - otherwise -> accessory decoder without feedback (TT=00) with
-    //     the position of the two turnouts of this nibble, in the form
-    //     the Roco reference sends it (Z21PG bus trace, Rob Oct 2026:
-    //     request 42 00 80 C2 -> answer [call byte] 42 00 85 C7):
-    //       bit 7 (I) set, as the Z21PG does
+    //     the position of the two turnouts of this nibble, as a Lenz
+    //     LZV100 answers (Rob, Nov 2026: compatible with Lenz):
+    //       bit 7 (I) = 0 (only meaningful for decoders with feedback)
     //       Z1Z0 = first turnout, Z3Z2 = second turnout
-    //       01 = last command D2=0 (output 1) — also when not switched
-    //            yet: the Z21PG reports 01 for both, never 00
+    //       00 = not switched yet since start-up (position unknown)
+    //       01 = last command D2=0 (output 1)
     //       10 = last command D2=1 (output 2)
     //     (gAccessories holds what the clients sent: state bit 1 = D2=0)
-    //   Sent with the normal call byte (the Z21PG does: 1E4 before 42).
+    //   Previously (Oct 2026) this copied the Roco Z21PG: I=1 and 01 for
+    //   turnouts that were never switched. An RS-Bus monitor then showed
+    //   every address without a module as "two turnouts, position 1,
+    //   still switching" (TMC log 23-11-2026). Turnouts that WERE switched
+    //   still report their position, so the MultiMaus icon keeps working.
     //   ASSUMPTION to verify: 10 for D2=1. If the icon is now exactly
     //   the wrong way round, swap 0x01/0x02 below.
     if (il >= 4 && (in[2] == 0x80 || in[2] == 0x81)) {
@@ -1284,14 +1287,13 @@ XNHandleResult XpressNetHandler::handleSwitchQuery(const uint8_t* in, uint8_t il
         bool    present   = (protoAddr <= 127) && gRsBusHal.isSeen(hwAddr);
         uint8_t nibData   = present ? gRsBusHal.getNibble(hwAddr, nibble) : 0;
         uint8_t tt        = present ? gRsBusHal.getType(hwAddr) : 0;
-        uint8_t iBit = 0;
+        uint8_t iBit = 0;                         // LENZ: I=0 FOR DECODERS WITHOUT FEEDBACK
         if (!present) {
-            iBit = 0x80;
             for (uint8_t k = 0; k < 2; k++) {
                 uint16_t a = (uint16_t)protoAddr * 4 + nibble * 2 + k + 1;
-                bool p1 = a < MAX_ACCESSORIES && gAccessories[a].known
-                          && !(gAccessories[a].state & 0x01);       // D2=1
-                uint8_t z = p1 ? 0x02 : 0x01;
+                if (a >= MAX_ACCESSORIES || !gAccessories[a].known) continue;   // NOT SWITCHED YET: 00
+                bool d2is1 = !(gAccessories[a].state & 0x01);
+                uint8_t z = d2is1 ? 0x02 : 0x01;
                 nibData |= (uint8_t)(z << (k * 2));
             }
         }
