@@ -9,7 +9,6 @@
 //  Overzicht:
 //    GP0  GP1  — LocoNet (TX/RX)
 //    GP32 GP33 — DCC H-brug EN / PH
-//    GP4        — DCC RailSync (LocoNet booster, via PIO)
 //    GP5        — CDE booster E-signaal (kortsluitdetectie)
 //    GP6  GP7  — OLED display (I2C SDA/SCL)
 //    GP8  GP9  - TX/RX uart1 debug port
@@ -40,7 +39,9 @@
 #define HW_DCC_PH_PIN       33   // GPIO33 — PH: het DCC-signaal (polariteit)
 static_assert(HW_DCC_EN_PIN == HW_DCC_PH_PIN - 1,
               "DCC library (TMC, PH/EN): EN must be PH - 1");
-#define HW_DCC_RAILSYNC_PIN 34   // GPIO34 — DCC RailSync voor LocoNet boosters (PIO)
+// GPIO34 — vrij: was de RailSync-driver voor LocoNet boosters. Die is eruit
+//          (Nov 2026); de LocoNet boosters zitten nu op de C/D-uitgang van
+//          de booster-brug, samen met de CDE-booster.
 #define HW_DCC_FAULT			 35   // GPIO35 — Fault signal for DCC Signal
 #define HW_DCC_ACTIVE		 36	// GPIO36 — Activate /sleep pi DCC H-Bridge
 #define HW_SM_FAULT			 37   // GPIO37 — Fault signal for programming track DCC Signal fault

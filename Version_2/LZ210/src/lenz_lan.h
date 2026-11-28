@@ -21,6 +21,7 @@
 //       as FF FD 46 packets (max 3 pairs per packet)
 // ═══════════════════════════════════════════════════════════════
 #pragma once
+#include "../configurationdefaults.h"   // CFG_... default values
 #include "module_arch.h"
 #include "command_bus.h"
 #include "event_bus.h"
@@ -47,7 +48,7 @@
 // more conservative starting point; Rob can tune it further by
 // measuring Rocrail's actual idle interval directly via TraceLog's
 // existing "XN-LAN RX" logging.
-#define LENZ_LAN_TIMEOUT_DEFAULT_MS 60000
+#define LENZ_LAN_TIMEOUT_DEFAULT_MS (CFG_XN_LAN_TIMEOUT_S * 1000UL)   // default: configurationdefaults.h
 // A client whose TX buffer has had no room for this long is considered
 // dead (peer frozen / asleep with a zero receive window) and closed.
 #define LENZ_LAN_TX_STALL_MS  5000

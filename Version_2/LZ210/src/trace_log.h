@@ -54,6 +54,7 @@
 //    than blocking the calling module's own loop().
 // ═══════════════════════════════════════════════════════════════
 #pragma once
+#include "../configurationdefaults.h"   // CFG_... default values
 #include "module_arch.h"
 #include <Ethernet.h>
 
@@ -70,7 +71,7 @@
 // dynamically.
 #define TRACE_LOG_RING_SIZE   128
 #define TRACE_LOG_MSG_MAX     160
-#define TRACE_LOG_PORT_DEFAULT 23456
+#define TRACE_LOG_PORT_DEFAULT CFG_DEBUG_TCP_LOG_PORT   // default: configurationdefaults.h
 
 // ─────────────────────────────────────────────────────────────
 //  TraceLevel / TraceSource — added so the volume of TraceLog output

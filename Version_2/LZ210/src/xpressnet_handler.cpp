@@ -522,7 +522,7 @@ XNHandleResult XpressNetHandler::handleDeviceAddr(uint8_t* r, uint8_t& l) {
     // (e.g. DccCurrentMonitor::thresholdMv()). handleSVWrite() keeps
     // gCentrale.sv[0] and this EEPROM key in sync for the reverse
     // direction (an external XpressNet SV-write).
-    uint8_t addr = eepromStore().getUint8("xn.li_address", 1);
+    uint8_t addr = eepromStore().getUint8("xn.li_address", CFG_XN_LI_ADDRESS);
     if (addr == 0 || addr > 31) addr = 1;
     r[0]=0xF2; r[1]=0x01; r[2]=addr;
     r[3]=xorCheck(r,3); l=4; return XNHandleResult::REPLY;
@@ -1121,7 +1121,7 @@ XNHandleResult XpressNetHandler::handleTurnout(const uint8_t* in, uint8_t il,
     // dataByte is CUMULATIVE: shows the known state of all 4 TTs.
     //   bit = TT*2 + (thrown=1 ? 1 : 0)  → each output is one bit
     //   bit0=TT0 straight, bit1=TT0 thrown, bit2=TT1 straight, ...
-    if (_broadcastFn && d1 && clientAddr <= 512 && eepromStore().getBool("xn.sw_broadcast")) {
+    if (_broadcastFn && d1 && clientAddr <= 512 && eepromStore().getBool("xn.sw_broadcast", CFG_XN_SW_BROADCAST)) {
         uint8_t  decoder  = in[1] & 0x3F;
         uint8_t  dataByte = 0;
         for (uint8_t tt = 0; tt < 4; tt++) {
@@ -1166,7 +1166,7 @@ XNHandleResult XpressNetHandler::handleTurnout(const uint8_t* in, uint8_t il,
     // ("xn.rs485_sw_echo", XpressNet page) in case a Lenz handheld
     // (LH100) turns out not to like it. LAN/USB unchanged.
     if (_srcId == ModuleId::XPRESSNET_RS485 && il >= 4 &&
-        eepromStore().getBool("xn.rs485_sw_echo", true)) {
+        eepromStore().getBool("xn.rs485_sw_echo", CFG_XN_RS485_SW_ECHO)) {
         r[0] = in[0]; r[1] = in[1]; r[2] = in[2];
         r[3] = xorCheck(r, 3);
         l = 4;

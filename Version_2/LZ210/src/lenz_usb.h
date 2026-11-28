@@ -1,4 +1,5 @@
 #pragma once
+#include "../configurationdefaults.h"   // CFG_... default values
 #include "module_arch.h"
 #include "command_bus.h"
 #include "event_bus.h"
@@ -27,7 +28,7 @@
 #define LENZ_USB_HDR_BC      0xFD   // Second byte: broadcast
 #define LENZ_USB_TIMEOUT_MS  5000   // Inactivity timeout (5s)
 #define LENZ_USB_PROG_TO     90000  // Programming mode timeout (90s)
-#define LENZ_USB_BAUD        57600  // Serial baud rate
+#define LENZ_USB_BAUD        CFG_USB_BAUD  // Serial baud rate
 #define LENZ_USB_FRAME_TIMEOUT_MS 250 // Max time allowed for an incomplete frame (spec: "01/01/00")
 
 class LenzUsb : public ProtocolModule {

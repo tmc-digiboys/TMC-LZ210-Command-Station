@@ -21,7 +21,7 @@
 //    - It applies to all three bridges: DCC, SM and CDE share the same
 //      PH/EN pins, so there is ONE state machine for all of them. The
 //      bridge whose nFAULT started an episode is remembered for the log
-//      and the statistics. CDE only takes part while sys.cde_enable is on
+//      and the statistics. the booster bridge (CDE + LocoNet boosters) only takes part while in use (sys.boost_enable or sys.cde_enable)
 //      (otherwise its nFAULT pin floats). SM only while programming
 //      (DccHal sets Params::mask): a short on the layout couples into
 //      the nFAULT pin of a bridge with nothing connected.

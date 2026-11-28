@@ -1,4 +1,5 @@
 #pragma once
+#include "../configurationdefaults.h"   // CFG_... default values
 #include "module_arch.h"
 #include "command_bus.h"
 #include "event_bus.h"
@@ -67,7 +68,7 @@ enum class XNSlaveType : uint8_t {
 // concern, Rob) for as long as it's tolerated. Made configurable
 // specifically to balance this tradeoff without needing a re-flash to
 // tune it.
-#define XN_PRESENCE_TIMEOUT_MS 10000
+#define XN_PRESENCE_TIMEOUT_MS CFG_RS485_PRESENCE_TO_MS   // default: configurationdefaults.h
 #define XN_RS485_TX_SETTLE    10
 #define XN_RS485_BC_REPEAT    1
 #define XN_RS485_RX_BUF       32

@@ -116,8 +116,8 @@ LN_STATUS LnTcp::onMessage(const LnMsg& msg) {
 //  _refreshConfig() — same pattern as TraceLog::_refreshConfig()
 // ─────────────────────────────────────────────────────────────
 void LnTcp::_refreshConfig() {
-    bool     enabled = eepromStore().getBool("lntcp.enable", false);
-    uint16_t port    = eepromStore().getUint16("lntcp.port", LN_TCP_PORT_DEFAULT);
+    bool     enabled = eepromStore().getBool("lntcp.enable", CFG_LNTCP_ENABLE);
+    uint16_t port    = eepromStore().getUint16("lntcp.port", CFG_LNTCP_PORT);
 
     if (enabled == _enabledCached && port == _portCached) return;
 

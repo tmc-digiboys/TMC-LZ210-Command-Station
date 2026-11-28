@@ -442,7 +442,7 @@ void XpressNetRs485::_pollSlave(uint8_t addr) {
         // own display of it — see the RS-Bus status table's equivalent
         // — not for this absence decision any more.
         sl.missCount++;
-        uint32_t timeoutMs = eepromStore().getUint32("rs485.presence_to_ms", XN_PRESENCE_TIMEOUT_MS);
+        uint32_t timeoutMs = eepromStore().getUint32("rs485.presence_to_ms", CFG_RS485_PRESENCE_TO_MS);
         if (sl.present && (millis() - sl.lastSeenMs) > timeoutMs) {
             sl.present   = false;
             sl.missCount = 0;

@@ -1,4 +1,5 @@
 #pragma once
+#include "../configurationdefaults.h"   // CFG_... default values
 // ═══════════════════════════════════════════════════════════════
 //  power_monitor.h  —  onboard power-rail voltage monitoring
 //
@@ -51,7 +52,7 @@
 // the regulator's tolerance and this assumption's accuracy directly
 // scales every reconstructed rail voltage (Rob measured 3230mV vs.
 // the nominal 3300 on his own board).
-#define PWR_ADC_VREF_MV  3300
+#define PWR_ADC_VREF_MV  CFG_PWR_VREF_MV   // default: configurationdefaults.h
 
 // ─────────────────────────────────────────────────────────────
 //  PowerRailMonitor — reads one ADC-capable pin (the voltage across
@@ -98,7 +99,7 @@ public:
     // immediately, without needing a reboot.
     void loop() {
         uint16_t raw = (uint16_t)analogRead(_pin);
-        uint16_t vrefMv = eepromStore().getUint16("pwr.vref_mv", PWR_ADC_VREF_MV);
+        uint16_t vrefMv = eepromStore().getUint16("pwr.vref_mv", CFG_PWR_VREF_MV);
         _measuredMv = (uint16_t)(((uint32_t)raw * vrefMv) / PWR_ADC_MAX);
         _railMv = (uint16_t)(((uint32_t)_measuredMv * (_rSeriesOhm + _rMeasureOhm))
                               / _rMeasureOhm);

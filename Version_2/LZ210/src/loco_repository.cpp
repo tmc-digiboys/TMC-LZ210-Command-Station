@@ -136,7 +136,7 @@ LocoBase* LocoRepository::findOrCreate(uint16_t address) {
 // it, so e.g. a MultiMaus opens a new loco in this mode. A throttle
 // that drives the loco in another mode still overrides it per loco.
 uint8_t LocoRepository::defaultStepMode() {
-    switch (eepromStore().getUint8("dcc.steps", 128)) {
+    switch (eepromStore().getUint8("dcc.steps", CFG_DCC_STEPS)) {
         case 14: return 0;
         case 28: return 2;
         default: return 4;

@@ -8,12 +8,9 @@
 //    GPIO33 (pinPh)       — PH: the DCC signal (H-bridges in PH/EN mode)
 //    GPIO32 (pinEn)       — EN: bridge on/off, RailCom gap, inrush pulses
 //                           (the library needs EN = PH - 1)
-//    GPIO34 (pinRailSync) — Third, PIO-driven DCC output without RailCom,
-//                     used as RailSync for LocoNet boosters (via
-//                     enable_additional_DCC_output() in begin()). On
-//                     this hardware revision there is NO manual
-//                     H-bridge enable anymore (the H-bridge is driven
-//                     purely via PH/EN, GPIO33/32).
+//    (GPIO34 was a third, PIO-driven RailSync output for LocoNet
+//     boosters; gone since Nov 2026 — the LocoNet boosters now take their
+//     DCC from the booster bridge, the C/D output shared with CDE.)
 //    GP5  (pinCde)  — CDE booster E-signal input (short-circuit
 //                     detection). Normally a square wave synchronised
 //                     with the DCC signal; on a short circuit the
@@ -47,6 +44,7 @@
 //  targeted a DRV8871 H-bridge unsuitable for current sensing.
 // ═══════════════════════════════════════════════════════════════
 #pragma once
+#include "../configurationdefaults.h"   // CFG_... default values
 #include "hardware_config.h"
 #include "module_arch.h"
 #include "command_bus.h"
@@ -75,7 +73,7 @@
 // between Rob's measured normal (~2050mV) and fault (~1820-1940mV)
 // voltages — Rob should tune this against his own board's actual
 // measured values.
-constexpr uint16_t CDE_SHORT_MV = 1950;
+constexpr uint16_t CDE_SHORT_MV = CFG_SYS_CDE_SHORT_MV;   // default: configurationdefaults.h
 
 // Default/fallback threshold for CDE short-circuit detection: a
 // continuous low-voltage phase on the E-signal longer than this is
@@ -84,7 +82,7 @@ constexpr uint16_t CDE_SHORT_MV = 1950;
 // is only the fallback default. A normal DCC square wave produces low
 // phases of ~70µs. 500µs gives a margin of roughly 7x while still
 // reacting quickly to a genuine short circuit.
-constexpr uint32_t CDE_SHORT_US = 500;
+constexpr uint32_t CDE_SHORT_US = CFG_SYS_CDE_SHORT_US;   // default: configurationdefaults.h
 
 // Default/fallback debounce for confirming the E-signal has GENUINELY
 // recovered (voltage back above CDE_SHORT_MV to stay), rather than one
@@ -107,7 +105,7 @@ constexpr uint32_t CDE_SHORT_US = 500;
 // react quickly to an actual recovery — but Rob should verify/tune
 // this against his board's actual measured spike width via LSA, the
 // same way CDE_SHORT_US itself was tuned.
-constexpr uint32_t CDE_CLEAR_US = 30;
+constexpr uint32_t CDE_CLEAR_US = CFG_SYS_CDE_CLEAR_US;   // default: configurationdefaults.h
 
 // Default/fallback startup grace period: for this long after track
 // power is switched ON, _checkCdeShort() does not evaluate the
@@ -129,7 +127,7 @@ constexpr uint32_t CDE_CLEAR_US = 30;
 // during normal operation, and raising it to hundreds of ms to paper
 // over the power-on transient would slow down real short-circuit
 // protection everywhere, not just at startup.
-constexpr uint32_t CDE_STARTUP_GRACE_MS = 300;
+constexpr uint32_t CDE_STARTUP_GRACE_MS = CFG_SYS_CDE_GRACE_MS;   // default: configurationdefaults.h
 
 // Number of ADC samples averaged per check (after the settle reads
 // below). The RP2350's ADC is datasheet-specified at 9-9.2 ENOB
@@ -170,17 +168,15 @@ constexpr uint8_t CDE_ADC_SETTLE_READS = 8;
 // and the rest of the layout dark — indefinitely. Configurable via
 // EEPROM key "dcc.svc_timeout_ms" (web interface); this constant is
 // only the fallback default.
-constexpr uint32_t SERVICE_MODE_TIMEOUT_MS = 3000;
+constexpr uint32_t SERVICE_MODE_TIMEOUT_MS = CFG_DCC_SVC_TIMEOUT_MS;   // default: configurationdefaults.h
 
 class DccHal : public HardwareModule {
 public:
     DccHal(uint8_t pinPh  = HW_DCC_PH_PIN,
            uint8_t pinEn = HW_DCC_EN_PIN,
-           uint8_t pinRailSync   = HW_DCC_RAILSYNC_PIN,
            uint8_t pinCde  = HW_CDE_PIN)
         : HardwareModule("DccHal", ModuleId::DCC_HAL, ModuleCore::CORE0)
         , _pinPh(pinPh), _pinEn(pinEn)
-        , _pinRailSync(pinRailSync)
         , _pinCde(pinCde) {}
 
     // ── HardwareModule interface ───────────────────────────
@@ -193,12 +189,12 @@ public:
     void loop()  override;
 
     void usedPins(const uint8_t*& pins, uint8_t& count) const override {
-        static uint8_t p[13];
-        p[0]=_pinPh; p[1]=_pinEn; p[2]=_pinRailSync; p[3]=_pinCde;
-        p[4]=HW_DCC_ACTIVE; p[5]=HW_CDE_ACTIVE; p[6]=HW_SM_ACTIVE;
-        p[7]=HW_DCC_FAULT; p[8]=HW_SM_FAULT; p[9]=HW_CDE_FAULT;
-        p[10]=HW_DCC_SENSE; p[11]=HW_SM_SENSE; p[12]=HW_CDE_SENSE;
-        pins = p; count = 13;
+        static uint8_t p[12];
+        p[0]=_pinPh; p[1]=_pinEn; p[2]=_pinCde;
+        p[3]=HW_DCC_ACTIVE; p[4]=HW_CDE_ACTIVE; p[5]=HW_SM_ACTIVE;
+        p[6]=HW_DCC_FAULT; p[7]=HW_SM_FAULT; p[8]=HW_CDE_FAULT;
+        p[9]=HW_DCC_SENSE; p[10]=HW_SM_SENSE; p[11]=HW_CDE_SENSE;
+        pins = p; count = 12;
     }
 
     // Emergency reset — turns off track power immediately
@@ -280,7 +276,7 @@ public:
 
 private:
     DCCPacketScheduler _dcc;
-    uint8_t _pinPh, _pinEn, _pinRailSync, _pinCde;
+    uint8_t _pinPh, _pinEn, _pinCde;
     bool    _power  = false;
     bool    _initOk = false;
 
@@ -356,7 +352,8 @@ private:
     // Oct 2026). A bridge that is not in use sleeps — a sleeping DRV887x
     // gives no nFAULT, so supply dips no longer show up on SM/CDE:
     //   DCC_ACTIVE = power && !programming && DCC bridge on
-    //   CDE_ACTIVE = power && !programming && sys.cde_enable && CDE bridge on
+    //   CDE_ACTIVE = power && !programming && booster bridge in use
+    //                (sys.boost_enable or sys.cde_enable) && booster bridge on
     //   SM_ACTIVE  = power && programming
     // "Bridge on" (_bridgeOn) is switched off by a short (when only that
     // bridge goes off) or by the web interface, and back on by a power-on.
@@ -437,7 +434,7 @@ private:
     HBridgeGuard::Params      _gp{10, 3, 5000, 1000, 0x03};
     HBridgeGuard::PowerParams _gpp[HBridgeGuard::NB]{};
     uint32_t             _gpRefreshMs = 0;
-    bool                 _cdeEnabled  = true;   // sys.cde_enable, refreshed with the params
+    bool                 _cdeEnabled  = true;   // booster bridge in use (sys.boost_enable || sys.cde_enable), refreshed with the params
     void _refreshGuardParams();
     void _updateGuards();
 
@@ -487,9 +484,9 @@ private:
     // some genuine ACKs) — duration (DCC_ACK_MIN_MS/MAX in
     // dcc_current_monitor.h) is likely the more effective lever for
     // those specifically, not this threshold.
-    DccCurrentMonitor _senseDcc{HW_DCC_SENSE, "dcc", 67};
-    DccCurrentMonitor _senseSm {HW_SM_SENSE,  "sm",  160, /*servesServiceMode=*/true};
-    DccCurrentMonitor _senseCde{HW_CDE_SENSE, "cde", 160};
+    DccCurrentMonitor _senseDcc{HW_DCC_SENSE, "dcc", CFG_DCC_ACK_MV};
+    DccCurrentMonitor _senseSm {HW_SM_SENSE,  "sm",  CFG_SM_ACK_MV, /*servesServiceMode=*/true};
+    DccCurrentMonitor _senseCde{HW_CDE_SENSE, "cde", CFG_CDE_ACK_MV};
 
 };
 

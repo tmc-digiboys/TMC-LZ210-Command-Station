@@ -116,7 +116,7 @@ XNHandleResult XnInterfaceLayer::process(XpressNetHandler& handler,
         // gCentrale.sv[0] — so this stays consistent with what RS485
         // reports, and with any change made via the web interface)
         if (h == 0xF2 && id == 0x01) {
-            uint8_t addr = eepromStore().getUint8("xn.li_address", 1);
+            uint8_t addr = eepromStore().getUint8("xn.li_address", CFG_XN_LI_ADDRESS);
             if (addr == 0 || addr > 31) addr = 1;
             r[0] = 0xF2; r[1] = 0x01; r[2] = addr;
             r[3] = XpressNetHandler::xorCheck(r, 3); l = 4;

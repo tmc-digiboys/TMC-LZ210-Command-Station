@@ -186,7 +186,7 @@ public:
     // DCC_ADC_VREF_MV nominal value, so this reading is calibrated
     // consistently with the rest of the web interface.
     uint16_t lastMv() const {
-        uint16_t vrefMv = eepromStore().getUint16("pwr.vref_mv", DCC_ADC_VREF_MV);
+        uint16_t vrefMv = eepromStore().getUint16("pwr.vref_mv", CFG_PWR_VREF_MV);
         return (uint16_t)(((uint32_t)_lastAdc * vrefMv) / DCC_ADC_MAX);
     }
 

@@ -60,6 +60,7 @@
 //  each in its own detected protocol's format.
 // ═══════════════════════════════════════════════════════════════
 #pragma once
+#include "../configurationdefaults.h"   // CFG_... default values
 #include "module_arch.h"
 #include "loconet_module.h"
 #include "eeprom_store.h"
@@ -71,7 +72,7 @@
 #define LN_TCP_LINE_BUF     64    // Max ASCII line length (a LocoNet message is
                                     // at most ~16 bytes; as hex-with-spaces that's
                                     // under 50 chars — generous margin)
-#define LN_TCP_PORT_DEFAULT 1234  // No standard port is defined by either protocol;
+#define LN_TCP_PORT_DEFAULT CFG_LNTCP_PORT  // No standard port is defined by either protocol;
                                     // kept as the default since neither Rocrail nor
                                     // JMRI appear to mandate a specific one —
                                     // configured per-installation on the client side

@@ -1,4 +1,5 @@
 #pragma once
+#include "../configurationdefaults.h"   // CFG_... default values
 #include "module_arch.h"
 
 // ═══════════════════════════════════════════════════════════════
@@ -67,11 +68,17 @@ struct ParamDef {
         bool     b;
         uint8_t  bytes[20];   // 20 bytes: plenty for a MAC (17+null), an IP, etc.
     } value;
+    // Same layout as `value`, including the text bytes: resetToDefaults()
+    // copies sizeof(value) bytes from here. Without bytes[] the default
+    // of a STRING (IP, gateway, subnet, hostname, MAC) was never kept,
+    // and a factory reset left those fields empty (and read 16 bytes
+    // past this union) — Rob, Nov 2026.
     union {
         uint8_t  u8;
         uint16_t u16;
         uint32_t u32;
         bool     b;
+        uint8_t  bytes[20];
     } defaultValue;
 };
 

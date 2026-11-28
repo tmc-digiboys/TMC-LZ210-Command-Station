@@ -450,9 +450,9 @@ bool TraceLog::_pop(Entry& out) {
 //  _refreshConfig() — see trace_log.h's declaration comment
 // ─────────────────────────────────────────────────────────────
 void TraceLog::_refreshConfig() {
-    bool     enabled = eepromStore().getBool("debug.tcp_log_enable", false);
-    uint16_t port    = eepromStore().getUint16("debug.tcp_log_port", TRACE_LOG_PORT_DEFAULT);
-    uint8_t  output  = eepromStore().getUint8("debug.log_output", 0);
+    bool     enabled = eepromStore().getBool("debug.tcp_log_enable", CFG_DEBUG_TCP_LOG_ENABLE);
+    uint16_t port    = eepromStore().getUint16("debug.tcp_log_port", CFG_DEBUG_TCP_LOG_PORT);
+    uint8_t  output  = eepromStore().getUint8("debug.log_output", CFG_DEBUG_LOG_OUTPUT);
     if (output > 2) output = 0;
 
     // The TCP side only exists when output is LAN or both; with serial

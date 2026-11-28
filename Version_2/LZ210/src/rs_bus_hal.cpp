@@ -145,7 +145,7 @@ void RsBusHal::onEvent(const Event& ev) {
         traceLog().logf(TraceLevel::INFO, TraceSource::RS_BUS, "power-off -> RS-Bus stop");
         rsBus.stop();
         _powered = false;
-        if (eepromStore().getBool("rsbus.clear_on_power", false)) {
+        if (eepromStore().getBool("rsbus.clear_on_power", CFG_RSBUS_CLEAR_ON_POWER)) {
             traceLog().logf(TraceLevel::INFO, TraceSource::RS_BUS,
                              "rsbus.clear_on_power -> clearing feedback table");
             clearAll();
@@ -197,7 +197,7 @@ void RsBusHal::loop() {
     // case this filter prevents flooding connected clients. Read live
     // (not cached) so a change via the web interface takes effect on
     // the very next loop() call, without needing a restart.
-    bool deltaFilter = eepromStore().getBool("rsbus.delta_filter", true);
+    bool deltaFilter = eepromStore().getBool("rsbus.delta_filter", CFG_RSBUS_DELTA_FILTER);
 
     if (rsBus.getRsFeedbacks(message, length)) {
         _lastRxMs = now;  // any genuine poll result counts as "still alive",
@@ -351,7 +351,7 @@ void RsBusHal::_checkWatchdog(uint32_t now) {
     // panel); 0 disables the watchdog entirely, for anyone who'd
     // rather investigate a stall themselves than have it silently
     // recovered.
-    uint16_t timeoutS = eepromStore().getUint16("rsbus.watchdog_s", 15);
+    uint16_t timeoutS = eepromStore().getUint16("rsbus.watchdog_s", CFG_RSBUS_WATCHDOG_S);
     if (timeoutS == 0) return;
 
     if (now - _lastRxMs < (uint32_t)timeoutS * 1000) return;

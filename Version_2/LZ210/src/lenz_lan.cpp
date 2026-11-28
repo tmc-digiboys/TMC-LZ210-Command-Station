@@ -99,7 +99,7 @@ void LenzLan::begin() {
     traceSerial.print(Ethernet.linkStatus());
     traceSerial.print(" IP="); traceSerial.println(Ethernet.localIP());
 
-    uint16_t port = eepromStore().getUint16("lenz.port", 5550);
+    uint16_t port = eepromStore().getUint16("lenz.port", CFG_LENZ_PORT);
     _server = new EthernetServer(port);
     _server->begin();
     for (uint8_t i = 0; i < LENZ_LAN_MAX_CLIENTS; i++) {
@@ -582,7 +582,7 @@ void LenzLan::_onClientLost(const LenzClient& c, const char* why) {
     _lostCount++;
     _lastLostMs = millis();
     snprintf(_lastLostWhy, sizeof(_lastLostWhy), "%s", why);
-    uint8_t action = eepromStore().getUint8("xn.lan_lost_action", 1);
+    uint8_t action = eepromStore().getUint8("xn.lan_lost_action", CFG_XN_LAN_LOST_ACTION);
     if (action == 0 || gCentrale.trackPowerOff) {
         traceLog().logf(TraceLevel::WARNING, TraceSource::XN_LAN,
                         "client %d.%d.%d.%d lost (%s) -> no action (%s)",
@@ -871,7 +871,7 @@ void LenzLan::_sendFeedbackBulk(const uint8_t* addr, const uint8_t* data,
 void LenzLan::_checkTimeouts() {
     uint32_t now = millis();
     uint32_t normalTimeoutMs = (uint32_t)eepromStore().getUint16(
-        "xn.lan_timeout_s", LENZ_LAN_TIMEOUT_DEFAULT_MS / 1000) * 1000;
+        "xn.lan_timeout_s", CFG_XN_LAN_TIMEOUT_S) * 1000;
     for (uint8_t i = 0; i < LENZ_LAN_MAX_CLIENTS; i++) {
         if (!_clients[i].active) continue;
         uint32_t timeout = _clients[i].progMode

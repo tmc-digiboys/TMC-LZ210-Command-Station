@@ -33,7 +33,7 @@ void LenzUsb::begin() {
     // settings rather than actually rate-/frame-limiting transfer by
     // them, so this mainly exists for client software that insists on
     // specific values rather than because the link itself needs it.
-    Serial.begin(eepromStore().getUint32("usb.baud", LENZ_USB_BAUD),
+    Serial.begin(eepromStore().getUint32("usb.baud", CFG_USB_BAUD),
                  serialConfigFromEeprom("usb"));
     _rxLen        = 0;
     _progMode     = false;

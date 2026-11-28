@@ -1,4 +1,5 @@
 #pragma once
+#include "../configurationdefaults.h"   // CFG_... default values
 #include "module_arch.h"
 #include "command_bus.h"
 #include "event_bus.h"
@@ -34,7 +35,7 @@
 //  LocoNet dispatch, RS-Bus (RMBus) data.
 // ═══════════════════════════════════════════════════════════════
 
-#define Z21_PORT           21105          // UDP port number
+#define Z21_PORT           CFG_Z21_PORT          // UDP port number
 #define Z21_MAX_CLIENTS    16             // Max tracked clients
 // Default client inactivity timeout (ms) — matches the official Z21
 // LAN Protocol Specification's own requirement: "Each client is
@@ -48,7 +49,7 @@
 // SetBroadcastFlags, resuming only after re-sending it). Now EEPROM-
 // configurable ("z21.client_timeout_s") with this as the default,
 // read live in _checkTimeouts().
-#define Z21_CLIENT_TIMEOUT_DEFAULT_MS 60000
+#define Z21_CLIENT_TIMEOUT_DEFAULT_MS (CFG_Z21_CLIENT_TIMEOUT_S * 1000UL)   // default: configurationdefaults.h
 #define Z21_UDP_BUF        256            // UDP transmit buffer size
 
 // ─────────────────────────────────────────────────────────────

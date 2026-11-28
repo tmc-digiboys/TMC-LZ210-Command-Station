@@ -22,7 +22,7 @@ Webserver gWebserver;
 // configured port (EEPROM key "web.port", web interface, default
 // WEB_PORT) and resets the active-client counter to 0.
 void Webserver::begin() {
-    uint16_t port = eepromStore().getUint16("web.port", WEB_PORT);
+    uint16_t port = eepromStore().getUint16("web.port", CFG_WEB_PORT);
     _port = port;
     _server = new EthernetServer(port);
     _server->begin();
@@ -295,7 +295,7 @@ void Webserver::_handleClient(EthernetClient& client) {
             return;
         }
         if (_pathEquals(req.path, "/bridge")) {
-            // One H-bridge on/off by hand (DCC = 0, CDE = 2). Goes to
+            // One H-bridge on/off by hand (DCC = 0, booster bridge CDE + LocoNet = 2). Goes to
             // DccHal (core0) through the CommandBus.
             const char* bp = strstr(req.body, "b=");
             const char* op = strstr(req.body, "on=");
@@ -743,16 +743,16 @@ const __FlashStringHelper* Webserver::_sockStateName(uint8_t sr) {
 // configured with (same EEPROM keys and defaults as their begin()).
 const __FlashStringHelper* Webserver::_portService(uint16_t port, bool udp) {
     if (udp) {
-        if (port == eepromStore().getUint16("z21.port", 21105)) return F("Z21");
+        if (port == eepromStore().getUint16("z21.port", CFG_Z21_PORT)) return F("Z21");
         if (port == 5353) return F("mDNS");
         if (port == 68)   return F("DHCP client");
         return F("UDP (other)");
     }
     if (port == _port)                                         return F("Web interface");
-    if (port == eepromStore().getUint16("lenz.port", 5550))    return F("LenzLAN");
-    if (port == eepromStore().getUint16("lntcp.port", LN_TCP_PORT_DEFAULT))
+    if (port == eepromStore().getUint16("lenz.port", CFG_LENZ_PORT))    return F("LenzLAN");
+    if (port == eepromStore().getUint16("lntcp.port", CFG_LNTCP_PORT))
                                                                return F("LocoNet-over-TCP");
-    if (port == eepromStore().getUint16("debug.tcp_log_port", TRACE_LOG_PORT_DEFAULT))
+    if (port == eepromStore().getUint16("debug.tcp_log_port", CFG_DEBUG_TCP_LOG_PORT))
                                                                return F("Debug log (TCP)");
     return F("TCP (other)");
 }
@@ -798,11 +798,11 @@ void Webserver::_panelStatus(EthernetClient& c) {
     c.print(Ethernet.dnsServerIP());
     c.print(F("</td></tr><tr><td>Address obtained via</td><td>"));
     if (gEthernetUsesDhcp)                          c.print(F("DHCP"));
-    else if (eepromStore().getBool("net.dhcp", true)) c.print(F("static (DHCP failed at startup)"));
+    else if (eepromStore().getBool("net.dhcp", CFG_NET_DHCP)) c.print(F("static (DHCP failed at startup)"));
     else                                            c.print(F("static (DHCP off)"));
     c.print(F("</td></tr><tr><td>mDNS name</td><td>"));
     {
-        const char* hn = eepromStore().getString("net.hostname", "tmc-centrale");
+        const char* hn = eepromStore().getString("net.hostname", CFG_NET_HOSTNAME);
         if (!hn || !hn[0]) hn = "tmc-centrale";
         _printEscaped(c, hn);
     }
@@ -900,7 +900,7 @@ void Webserver::_panelStatus(EthernetClient& c) {
               "connection on the web port; while it does, that port has no "
               "listening socket.</p></fieldset>"));
 
-    _autoRefresh(c, eepromStore().getUint16("web.refresh_sec", 4));
+    _autoRefresh(c, eepromStore().getUint16("web.refresh_sec", CFG_WEB_REFRESH_SEC));
     _shellClose(c);
 }
 
@@ -977,18 +977,25 @@ void Webserver::_panelSysteem(EthernetClient& c) {
         }
     }
     c.print(F("</p></fieldset>"));
-    c.print(F("<fieldset><legend>CDE Booster short-circuit response</legend>"
-              "<p class='hint'>Sets how the LZ210 responds when a CDE booster"
-              " detects a short circuit (E-signal held continuously low longer"
-              " than the threshold below). If no CDE booster is connected at "
-              "all, turn detection off entirely below — otherwise the "
-              "floating/undefined E-signal will read as a permanent, "
-              "never-clearing short circuit, and the CDE bridge's own nFAULT "
-              "pin (a separate, unrelated signal) will similarly read as "
-              "continuous spurious faults — the same setting now silences "
-              "both.</p>"));
-    _printField(c, "sys.cde_enable", "CDE booster connected (detection enabled)");
-    _printField(c, "sys.cde_mode", "Response to short circuit");
+    c.print(F("<fieldset><legend>Boosters (CDE and LocoNet)</legend>"
+              "<p class='hint'>The CDE booster and the LocoNet boosters get their "
+              "DCC from the same H-bridge, the C/D output (the booster bridge). "
+              "Everything set here for that bridge applies to both kinds of "
+              "booster: a short on the booster bridge, or switching it off, "
+              "switches all boosters off together.<br>"
+              "The booster bridge runs when LocoNet boosters are connected or a "
+              "CDE booster is connected; with neither it sleeps (an unused bridge "
+              "would only give spurious nFAULTs). 'CDE booster connected' also "
+              "watches the CDE E-signal: held low longer than the threshold below "
+              "= short circuit. Leave it off without a CDE booster, otherwise the "
+              "floating E-signal reads as a short that never clears.<br>"
+              "The response below applies to a short reported via the E-signal "
+              "and to a short on the booster bridge itself (nFAULT). 'Only the "
+              "boosters' switches only the booster bridge off; the command station "
+              "and the DCC track stay on.</p>"));
+    _printField(c, "sys.boost_enable", "LocoNet boosters connected (booster bridge in use)");
+    _printField(c, "sys.cde_enable", "CDE booster connected (E-signal detection, also runs the booster bridge)");
+    _printField(c, "sys.cde_mode", "Response to a booster short (E-signal or booster bridge)");
     _printField(c, "sys.cde_short_mv", "Short-circuit voltage threshold (mV)");
     _printField(c, "sys.cde_short_us", "Short-circuit duration threshold (&micro;s)");
     _printField(c, "sys.cde_clear_us", "Recovery-confirm debounce (&micro;s)");
@@ -997,10 +1004,11 @@ void Webserver::_panelSysteem(EthernetClient& c) {
               "<fieldset><legend>nFAULT guard (H-bridges)</legend>"
               "<p class='hint'>Every nFAULT (with IMODE quad-level 1 always an "
               "overcurrent, OCP) starts the inrush pattern at once, from the "
-              "interrupt. DCC, SM and CDE share the same PH/EN signals, so the "
-              "inrush affects all three. Only the bridges in use react to their "
-              "nFAULT: SM only while programming, DCC otherwise, CDE only when "
-              "'CDE booster connected' is on. After the pattern, normal DCC must "
+              "interrupt. DCC, SM and the booster bridge (CDE + LocoNet boosters) "
+              "share the same PH/EN signals, so the inrush affects all three. "
+              "Only the bridges in use react to their nFAULT: SM only while "
+              "programming, DCC otherwise, the booster bridge only when boosters "
+              "are connected (Boosters, above). After the pattern, normal DCC must "
               "run for the verify time without nFAULT; an nFAULT in that time "
               "starts the next attempt, and after the last attempt it cuts "
               "track power. The SENSE curve during the inrush is only "
@@ -1010,7 +1018,7 @@ void Webserver::_panelSysteem(EthernetClient& c) {
     _printField(c, "nf.verify_ms",     "Verify time after an inrush (ms)");
     _printField(c, "nf.curve_us",      "Inrush curve: window (&micro;s)");
     _printField(c, "nf.dcc_short",     "On a short on the DCC bridge");
-    _printField(c, "nf.cde_short",     "On a short on the CDE bridge (nFAULT: between station and booster)");
+    // (a short on the booster bridge: see Boosters, sys.cde_mode)
     _printField(c, "nf.restart_ms",  "After a short: wait before restarting (ms)");
     _printField(c, "nf.restart_max", "Automatic restarts before staying off (0 = never)");
     c.print(F("</fieldset>"
@@ -1192,7 +1200,7 @@ void Webserver::_panelLenzLan(EthernetClient& c) {
     if (!any) c.print(F("<tr><td colspan='4'>None</td></tr>"));
     c.print(F("</table><p class='hint'>A client is dropped when nothing has "
               "been received from it for "));
-    c.print(eepromStore().getUint16("xn.lan_timeout_s", 60));
+    c.print(eepromStore().getUint16("xn.lan_timeout_s", CFG_XN_LAN_TIMEOUT_S));
     c.print(F(" s (lifecheck). Clients lost unexpectedly since start: "));
     c.print(gLenzLan.lostCount());
     if (gLenzLan.lostCount()) {
@@ -1380,8 +1388,8 @@ void Webserver::_panelTraceLog(EthernetClient& c) {
 
     c.print(F("<fieldset><legend>Status</legend><table>"
               "<tr><td>Listening</td><td>"));
-    c.print(eepromStore().getBool("debug.tcp_log_enable", false) &&
-            eepromStore().getUint8("debug.log_output", 0) != 1 ? F("Yes") : F("No"));
+    c.print(eepromStore().getBool("debug.tcp_log_enable", CFG_DEBUG_TCP_LOG_ENABLE) &&
+            eepromStore().getUint8("debug.log_output", CFG_DEBUG_LOG_OUTPUT) != 1 ? F("Yes") : F("No"));
     c.print(F("</td></tr><tr><td>Client connected</td><td>"));
     c.print(traceLog().active() ? F("Yes") : F("No"));
     c.print(F("</td></tr></table></fieldset>"));
@@ -1466,7 +1474,7 @@ void Webserver::_panelDccHal(EthernetClient& c) {
               "ACK detection is unreliable.</p>"));
     _printField(c, "dcc.ack_mv", "DCC bridge (mV)");
     _printField(c, "sm.ack_mv",  "SM/programming track bridge (mV)");
-    _printField(c, "cde.ack_mv", "CDE bridge (mV)");
+    _printField(c, "cde.ack_mv", "Booster bridge, CDE + LocoNet (mV)");
     c.print(F("</fieldset><button class='btn'>Save</button></form>"));
 
     c.print(F("<h3>H-bridge status</h3>"
@@ -1531,7 +1539,7 @@ void Webserver::_panelDccHal(EthernetClient& c) {
               "<th>Shorts</th><th>nFAULT pulse length min / avg / max</th>"
               "<th>Current mA (now / max / limit)</th></tr>"));
     static const char* const kLimitKeys[HBridgeGuard::NB] = { "dcc.max_ma", "sm.max_ma", nullptr };
-    static const uint32_t    kLimitDef[HBridgeGuard::NB]  = { 3500, 1900, 0 };
+    static const uint32_t    kLimitDef[HBridgeGuard::NB]  = { CFG_DCC_MAX_MA, CFG_SM_MAX_MA, 0 };
     for (uint8_t b = 0; b < HBridgeGuard::NB; b++) {
         HBridgeGuard::BridgeView v = g.bridge(b);
         c.print(F("<tr><td>")); c.print(v.name);
@@ -1594,14 +1602,15 @@ void Webserver::_panelDccHal(EthernetClient& c) {
     c.print(F("<h3>H-bridges</h3><table><tr><th>Bridge</th><th>Active (nSLEEP)</th>"
               "<th>Switched</th><th>Automatic restart</th><th>Restarts used</th>"
               "<th></th></tr>"));
-    static const char* const kBrNames[3] = { "DCC", "SM", "CDE" };
+    static const char* const kBrNames[3] = { "DCC", "SM", "Booster (CDE + LocoNet)" };
     for (uint8_t b = 0; b < 3; b++) {
         c.print(F("<tr><td>")); c.print(kBrNames[b]);
         c.print(F("</td><td>")); c.print(gDccHal.bridgeActive(b) ? F("active") : F("sleep"));
         c.print(F("</td><td>"));
         if (b == 1)                     c.print(F("only while programming"));
-        else if (b == 2 && !eepromStore().getBool("sys.cde_enable", true))
-                                        c.print(F("no CDE booster (System)"));
+        else if (b == 2 && !eepromStore().getBool("sys.boost_enable", CFG_SYS_BOOST_ENABLE)
+                        && !eepromStore().getBool("sys.cde_enable", CFG_SYS_CDE_ENABLE))
+                                        c.print(F("no boosters connected (System)"));
         else                            c.print(gDccHal.bridgeOn(b) ? F("on") : F("OFF"));
         c.print(F("</td><td>")); c.print(gDccHal.restartPending(b) ? F("pending") : F("-"));
         c.print(F("</td><td>")); c.print((unsigned)gDccHal.restartCount(b));
@@ -1619,11 +1628,15 @@ void Webserver::_panelDccHal(EthernetClient& c) {
         c.print(F("</td></tr>"));
     }
     c.print(F("</table><p class='hint'>A bridge that is not in use sleeps and "
-              "gives no nFAULT: SM only runs while programming (then DCC and CDE "
-              "sleep), CDE only with 'CDE booster connected'. A short switches "
-              "everything off, or only that bridge (System panel: 'On a short on "
-              "the ... bridge'). Every power-on switches DCC and CDE on again and "
-              "starts the restart counts over.</p>"));
+              "gives no nFAULT: SM only runs while programming (then DCC and the "
+              "booster bridge sleep), the booster bridge only when boosters are "
+              "connected. The booster bridge feeds both the CDE booster and the "
+              "LocoNet boosters, so switching it off (or a short on it) switches "
+              "all boosters off. A short switches everything off, or only that "
+              "bridge (System panel: 'On a short on the DCC bridge' and, for the "
+              "booster bridge, 'Response to a booster short'). Every power-on "
+              "switches DCC and the booster bridge on again and starts the "
+              "restart counts over.</p>"));
     _shellClose(c);
 }
 
@@ -1747,7 +1760,7 @@ void Webserver::_panelRsBus(EthernetClient& c) {
 // ─────────────────────────────────────────────────────────────
 void Webserver::_panelLocos(EthernetClient& c) {
     _shellOpen(c, "locos", "Locomotives");
-    _autoRefresh(c, eepromStore().getUint16("web.refresh_sec", 4));
+    _autoRefresh(c, eepromStore().getUint16("web.refresh_sec", CFG_WEB_REFRESH_SEC));
     c.print(F("<h2>Locomotives</h2>"
               "<table><tr>"
               "<th>Address</th><th>Speed</th><th>Direction</th>"
@@ -1811,7 +1824,7 @@ void Webserver::_panelLocos(EthernetClient& c) {
 // ─────────────────────────────────────────────────────────────
 void Webserver::_panelLoconet(EthernetClient& c) {
     _shellOpen(c, "loconet", "LocoNet Slots");
-    _autoRefresh(c, eepromStore().getUint16("web.refresh_sec", 4));
+    _autoRefresh(c, eepromStore().getUint16("web.refresh_sec", CFG_WEB_REFRESH_SEC));
     c.print(F("<h2>LocoNet Slots</h2>"
               "<p class='hint'>Only locos currently holding a LocoNet slot "
               "are shown here (i.e. touched by a LocoNet throttle such as "
@@ -1912,7 +1925,7 @@ void Webserver::_panelLoconet(EthernetClient& c) {
 // ─────────────────────────────────────────────────────────────
 void Webserver::_panelTurnouts(EthernetClient& c) {
     _shellOpen(c, "turnouts", "Turnouts");
-    _autoRefresh(c, eepromStore().getUint16("web.refresh_sec", 4));
+    _autoRefresh(c, eepromStore().getUint16("web.refresh_sec", CFG_WEB_REFRESH_SEC));
     c.print(F("<h2>Turnouts</h2>"
               "<table><tr><th>Address</th><th>Position</th></tr>"));
     for (uint16_t i = 1; i < MAX_ACCESSORIES; i++) {
@@ -1945,7 +1958,7 @@ void Webserver::_panelTurnouts(EthernetClient& c) {
 // ─────────────────────────────────────────────────────────────
 void Webserver::_panelFeedback(EthernetClient& c) {
     _shellOpen(c, "feedback", "Feedback");
-    _autoRefresh(c, eepromStore().getUint16("web.refresh_sec", 4));
+    _autoRefresh(c, eepromStore().getUint16("web.refresh_sec", CFG_WEB_REFRESH_SEC));
     c.print(F("<h2>RS-Bus Feedback</h2>"
               "<p class='hint'>Module = RS-Bus hardware address (1-128, as "
               "configured on the decoder). This is not the same as the "

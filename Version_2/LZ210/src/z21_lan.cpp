@@ -68,11 +68,11 @@ namespace Z21Hdr {
 // ─────────────────────────────────────────────────────────────
 void Z21Lan::reopenUdp() {
     _udp.stop();
-    _udp.begin(eepromStore().getUint16("z21.port", Z21_PORT));
+    _udp.begin(eepromStore().getUint16("z21.port", CFG_Z21_PORT));
 }
 
 void Z21Lan::begin() {
-    uint16_t port = eepromStore().getUint16("z21.port", Z21_PORT);
+    uint16_t port = eepromStore().getUint16("z21.port", CFG_Z21_PORT);
     _udp.begin(port);
     // NOTE (was `memset(_clients, 0, sizeof(_clients));`): Z21Client
     // contains an IPAddress member, which — like every Arduino
@@ -1276,7 +1276,7 @@ Z21Client* Z21Lan::_findOrAddClient(const IPAddress& ip, uint16_t port) {
 // ─────────────────────────────────────────────────────────────
 void Z21Lan::_checkTimeouts() {
     uint32_t timeoutMs = (uint32_t)eepromStore().getUint16(
-        "z21.client_timeout_s", Z21_CLIENT_TIMEOUT_DEFAULT_MS / 1000) * 1000;
+        "z21.client_timeout_s", CFG_Z21_CLIENT_TIMEOUT_S) * 1000;
     uint32_t now = millis();
     for (uint8_t i = 0; i < Z21_MAX_CLIENTS; i++) {
         if (_clients[i].active &&

@@ -64,10 +64,10 @@ inline uint16_t serialConfigFor(uint8_t dataBits, uint8_t parity, uint8_t stopBi
 inline uint16_t serialConfigFromEeprom(const char* keyPrefix) {
     char key[24];
     snprintf(key, sizeof(key), "%s.databits", keyPrefix);
-    uint8_t dataBits = 5 + eepromStore().getUint8(key, 3);  // index 3 -> 8
+    uint8_t dataBits = 5 + eepromStore().getUint8(key, CFG_DBG_DATABITS);  // index 3 -> 8 (usb and dbg share these defaults)
     snprintf(key, sizeof(key), "%s.parity", keyPrefix);
-    uint8_t parity   = eepromStore().getUint8(key, 0);
+    uint8_t parity   = eepromStore().getUint8(key, CFG_DBG_PARITY);
     snprintf(key, sizeof(key), "%s.stopbits", keyPrefix);
-    uint8_t stopBits = eepromStore().getUint8(key, 0) == 1 ? 2 : 1;
+    uint8_t stopBits = eepromStore().getUint8(key, CFG_DBG_STOPBITS) == 1 ? 2 : 1;
     return serialConfigFor(dataBits, parity, stopBits);
 }

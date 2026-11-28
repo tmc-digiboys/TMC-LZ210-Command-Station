@@ -219,6 +219,9 @@ bool EepromStore::registerString(const char* key, const char* def,
     if (!_registerParam(key, ParamType::STRING, size, mid)) return false;
     strncpy((char*)_params[_count-1].value.bytes, def, size - 1);
     _params[_count-1].value.bytes[size - 1] = '\0';  // guarantee null-termination
+    // KEEP THE DEFAULT TOO, for resetToDefaults()
+    memcpy(_params[_count-1].defaultValue.bytes, _params[_count-1].value.bytes,
+           sizeof(_params[_count-1].defaultValue.bytes));
     return true;
 }
 
@@ -485,17 +488,21 @@ bool EepromStore::load() {
 //
 //  Mounts LittleFS if it is not already mounted (this method may be
 //  called before begin(), for a clean-slate reset), removes
-//  EEPROM_STORE_FILE if it exists, unmounts LittleFS again, and
-//  returns whether the removal succeeded. Intended to be called
+//  EEPROM_STORE_FILE if it exists, unmounts LittleFS again (only if it
+//  was not mounted before), and returns whether the removal succeeded. Intended to be called
 //  before begin() when the caller wants every parameter to start out
 //  at its registered default value on the next boot, ignoring
 //  whatever was previously persisted.
 // ─────────────────────────────────────────────────────────────
 bool EepromStore::clearStorage() {
-    // Delete the config file — LittleFS does not need to be mounted
+    // Delete the config file — LittleFS does not need to be mounted.
+    // Only unmount again when we mounted it here: after begin() the
+    // store itself uses the file system (unmounting it then made every
+    // later commit() fail silently — Nov 2026).
+    const bool wasMounted = _fsOk;
     if (!LittleFS.begin()) return false;
     bool ok = LittleFS.remove(EEPROM_STORE_FILE);
-    LittleFS.end();
+    if (!wasMounted) LittleFS.end();
     return ok;
 }
 
@@ -509,6 +516,9 @@ bool EepromStore::clearStorage() {
 //  will (after the usual commit delay) persist these restored
 //  defaults to flash.
 // ─────────────────────────────────────────────────────────────
+static_assert(sizeof(ParamDef::value) == sizeof(ParamDef::defaultValue),
+              "resetToDefaults() copies sizeof(value) bytes from defaultValue");
+
 void EepromStore::resetToDefaults() {
     for (uint8_t i = 0; i < _count; i++)
         memcpy(&_params[i].value, &_params[i].defaultValue,

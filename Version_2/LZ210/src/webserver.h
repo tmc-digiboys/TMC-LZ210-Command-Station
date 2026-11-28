@@ -1,4 +1,5 @@
 #pragma once
+#include "../configurationdefaults.h"   // CFG_... default values
 // ═══════════════════════════════════════════════════════════════
 //  webserver.h  —  HTTP configuration interface (core1)
 //
@@ -37,7 +38,7 @@
 #include "command_bus.h"          // CommandBus, DispatchDropEntry, for _panelSysteem()
 #include <Ethernet.h>
 
-#define WEB_PORT          80    // HTTP listen port
+#define WEB_PORT          CFG_WEB_PORT    // HTTP listen port
 #define WEB_MAX_REQ_SIZE  2048  // Maximum request body size (bytes)
 #define WEB_MAX_CLIENTS   2     // Maximum simultaneous HTTP connections
 

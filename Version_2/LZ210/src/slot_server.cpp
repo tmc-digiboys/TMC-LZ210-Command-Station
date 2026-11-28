@@ -174,7 +174,7 @@ void SlotServer::process100ms(LocoNetDispatcher& dispatcher)
 {
     uint32_t now = millis();
     // Read once per pass, outside the lock (see _echoExtFunctions()).
-    bool extEcho = eepromStore().getBool("ln.fn_ext_echo", true);
+    bool extEcho = eepromStore().getBool("ln.fn_ext_echo", CFG_LN_FN_EXT_ECHO);
     if (!_repo.lockWrite(500)) return;
     for (uint8_t i = 0; i < _repo.count(); i++) {
         LocoBase* l = const_cast<LocoBase*>(_repo.at(i));

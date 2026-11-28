@@ -190,7 +190,22 @@ void OledDisplay::_initDisplay() {
 // (showStatus()/showPower()/showSplash(), each of which calls
 // show() directly at the end) rather than being deferred to a
 // dirty-flag check here.
-void OledDisplay::loop() {}
+void OledDisplay::loop() {
+    // NEW NETWORK ADDRESS FROM CORE1: redraw the power screen (on core0,
+    // which owns the I2C bus)
+    if (_netNew) {
+        _netNew = false;
+        showPower(_powerOn);
+    }
+}
+
+// setNetwork() — remember the address line for the power screen. Only
+// copies text and sets a flag, so it is safe to call from core1.
+void OledDisplay::setNetwork(const char* ip, bool dhcp) {
+    snprintf(_netText, sizeof(_netText), "%s %s", ip, dhcp ? "DHCP" : "vast");
+    __sync_synchronize();   // text first, then the flag
+    _netNew = true;
+}
 
 // ── Framebuffer ───────────────────────────────────────────────
 
@@ -440,8 +455,12 @@ void OledDisplay::showStatus(const char* name, bool ok) {
 // indicator plus a DCC active/stopped line, then pushes the result to
 // the display. Called whenever track power changes state.
 void OledDisplay::showPower(bool on) {
+    _powerOn = on;
     clear();
     drawRect(0, 0, OLED_WIDTH, OLED_HEIGHT, false);
+    // NETWORK ADDRESS (row 1, free on this screen) — so the address can
+    // be read on the layout without a debug port
+    if (_netText[0]) { setCursor(0, 1); print(_netText); }
     setCursor(3, 2); print(on ? "  SPANNING AAN" : "  SPANNING UIT");
     drawHLine(10, 28, 108);
     drawHLine(10, 30, 108);

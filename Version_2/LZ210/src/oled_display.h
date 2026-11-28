@@ -124,6 +124,10 @@ public:
 
     // Shows a large power on/off indicator in the centre of the screen
     void showPower(bool on);
+    // Network line on the power screen ("192.168.0.200 DHCP" / "... vast").
+    // May be called from core1 (setup1, after Ethernet.begin()); core0's
+    // loop() then redraws the power screen with it.
+    void setNetwork(const char* ip, bool dhcp);
 
     // Shows the startup splash screen with firmware version
     void showSplash(const char* version);
@@ -155,6 +159,9 @@ private:
 
     // Dirty flag — show() is called from loop() when this is true
     volatile bool _dirty = false;
+    char _netText[FONT_COLS + 1] = {};   // shown on row 1 of the power screen
+    volatile bool _netNew = false;       // set by setNetwork(), handled in loop()
+    bool _powerOn = false;               // last state passed to showPower()
 
     // _cmd() — sends a single command byte to the SH1106 over I2C,
     // preceded by the SSD1306/SH1106 control byte 0x00 (which marks

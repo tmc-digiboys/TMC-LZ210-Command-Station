@@ -120,12 +120,12 @@ void DccHal::_checkCdeShort() {
     // short" automatically, this is simply an explicit setting: turn
     // detection off entirely when there genuinely is no booster wired
     // up to detect a short circuit from in the first place.
-    if (!eepromStore().getBool("sys.cde_enable", true)) return;
+    if (!eepromStore().getBool("sys.cde_enable", CFG_SYS_CDE_ENABLE)) return;
 
     // Startup grace period — see CDE_STARTUP_GRACE_MS's comment in
     // dcc_hal.h. Skip the check entirely until the booster has had
     // time to lock onto the DCC signal after power-on.
-    uint32_t graceMs = eepromStore().getUint16("sys.cde_grace_ms", CDE_STARTUP_GRACE_MS);
+    uint32_t graceMs = eepromStore().getUint16("sys.cde_grace_ms", CFG_SYS_CDE_GRACE_MS);
     if ((millis() - _powerOnMs) < graceMs) return;
 
     // Multiple throwaway reads, not just one — this specific node has a
@@ -145,7 +145,7 @@ void DccHal::_checkCdeShort() {
     for (uint8_t i = 0; i < CDE_ADC_SAMPLES; i++) sum += analogRead(_pinCde);
     uint16_t mv = (uint16_t)((sum * 3300UL) / (CDE_ADC_SAMPLES * 4095UL));
 
-    uint16_t thresholdMv = eepromStore().getUint16("sys.cde_short_mv", CDE_SHORT_MV);
+    uint16_t thresholdMv = eepromStore().getUint16("sys.cde_short_mv", CFG_SYS_CDE_SHORT_MV);
     bool belowThreshold = (mv < thresholdMv);
 
     // TEMP DIAGNOSTIC (Rob) — only logs on a threshold-crossing
@@ -167,7 +167,7 @@ void DccHal::_checkCdeShort() {
         // above. Only accept it as a recovery once it has stayed above
         // threshold for at least the configured clear-debounce.
         if (_cdeRecoverSinceUs == 0) { _cdeRecoverSinceUs = micros(); return; }
-        uint16_t clearUs = eepromStore().getUint16("sys.cde_clear_us", CDE_CLEAR_US);
+        uint16_t clearUs = eepromStore().getUint16("sys.cde_clear_us", CFG_SYS_CDE_CLEAR_US);
         if ((micros() - _cdeRecoverSinceUs) >= clearUs) {
             traceLog().logf(TraceLevel::WARNING, TraceSource::CDE, "CLEARED after %lu us above threshold", (unsigned long)clearUs);
             _cdeFaultSinceUs   = 0;
@@ -182,13 +182,13 @@ void DccHal::_checkCdeShort() {
     _cdeRecoverSinceUs = 0;
     if (_cdeFaultSinceUs == 0) { _cdeFaultSinceUs = micros(); return; }
 
-    uint16_t thresholdUs = eepromStore().getUint16("sys.cde_short_us", CDE_SHORT_US);
+    uint16_t thresholdUs = eepromStore().getUint16("sys.cde_short_us", CFG_SYS_CDE_SHORT_US);
     if ((micros() - _cdeFaultSinceUs) < thresholdUs) return;  // still within threshold
 
     // Below threshold continuously for longer than the duration threshold — short circuit detected.
     _cdeFaultSinceUs = 0;
 
-    uint8_t mode = eepromStore().getUint8("sys.cde_mode", 0);
+    uint8_t mode = eepromStore().getUint8("sys.cde_mode", CFG_SYS_CDE_MODE);
     // sys.cde_mode:
     //   0 = turn station off: power-off + LocoNet GPOFF (default, safest)
     //   1 = booster handles it locally: station stays on, booster deals with it itself
@@ -231,7 +231,8 @@ void DccHal::_guardShort(void*, uint8_t bridge, const char* why) {
 }
 
 // The one place a bridge fault switches power off (Rob & Aiko, Oct 2026).
-// Per bridge (nf.dcc_short / nf.cde_short) the response is either
+// Per bridge (nf.dcc_short for DCC, sys.cde_mode for the booster bridge,
+// the same choice as an E-signal short — Nov 2026) the response is either
 //   0 = everything off: as before — bookkeeping, POWER_OFF dispatched so
 //       the protocol modules (Rocrail) are told, track power off,
 //       short-circuit LED;
@@ -245,14 +246,17 @@ void DccHal::_guardShort(void*, uint8_t bridge, const char* why) {
 // own count.
 void DccHal::_onGuardShort(uint8_t bridge, const char* why) {
     if (!_power) return;  // already off
-    static const char* const names[3] = { "DCC", "SM", "CDE" };
+    static const char* const names[3] = { "DCC", "SM", "Booster" };
     uint8_t b = bridge < 3 ? bridge : 0;
 
     uint8_t other = (b == 0) ? 2 : (b == 2 ? 0 : 0xFF);
     bool otherRunning = (other != 0xFF) && !_serviceModeRequested &&
         (other == 0 ? _bridgeOn[0] : (_cdeEnabled && _bridgeOn[2]));
-    uint8_t mode = (b == 0) ? eepromStore().getUint8("nf.dcc_short", 0)
-                 : (b == 2) ? eepromStore().getUint8("nf.cde_short", 0) : 0;
+    // Booster bridge (CDE + LocoNet boosters): "Only the boosters" in
+    // sys.cde_mode = only this bridge off, the command station stays on.
+    // Both kinds of booster go off together: they share the bridge.
+    uint8_t mode = (b == 0) ? eepromStore().getUint8("nf.dcc_short", CFG_NF_DCC_SHORT)
+                 : (b == 2) ? eepromStore().getUint8("sys.cde_mode", CFG_SYS_CDE_MODE) : 0;
 
     if (mode == 1 && otherRunning) {
         traceLog().notef("[%lu] H-brug fault (%s) — only the %s bridge off, %s keeps running (%s)",
@@ -281,9 +285,9 @@ void DccHal::_onGuardShort(uint8_t bridge, const char* why) {
 
 // nf.restart_max = 0 disables automatic restart entirely.
 void DccHal::_scheduleRestart(uint8_t b, bool fullOff) {
-    static const char* const names[3] = { "DCC", "SM", "CDE" };
-    uint8_t  maxRestarts = eepromStore().getUint8 ("nf.restart_max", 3);
-    uint32_t restartMs   = eepromStore().getUint32("nf.restart_ms",  1000);
+    static const char* const names[3] = { "DCC", "SM", "Booster" };
+    uint8_t  maxRestarts = eepromStore().getUint8 ("nf.restart_max", CFG_NF_RESTART_MAX);
+    uint32_t restartMs   = eepromStore().getUint32("nf.restart_ms", CFG_NF_RESTART_MS);
     BridgeRestart& r = _rs[b];
     if (r.count < maxRestarts) {
         r.pending = true;
@@ -301,7 +305,7 @@ void DccHal::_scheduleRestart(uint8_t b, bool fullOff) {
 // switches the track on; the protocol modules hear about it through the
 // same railpower event as for any other power-on.
 void DccHal::_autoRestart(uint8_t b) {
-    static const char* const names[3] = { "DCC", "SM", "CDE" };
+    static const char* const names[3] = { "DCC", "SM", "Booster" };
     BridgeRestart& r = _rs[b];
     r.pending = false;
     r.count++;
@@ -335,7 +339,7 @@ void DccHal::_autoRestart(uint8_t b) {
 
 // Restart after a bridge-only short: just that bridge on again.
 void DccHal::_bridgeRestart(uint8_t b) {
-    static const char* const names[3] = { "DCC", "SM", "CDE" };
+    static const char* const names[3] = { "DCC", "SM", "Booster" };
     BridgeRestart& r = _rs[b];
     r.pending = false;
     r.count++;
@@ -349,7 +353,7 @@ void DccHal::_bridgeRestart(uint8_t b) {
 // Web interface: one bridge on/off by hand. Starts its restart count over.
 void DccHal::_setBridge(uint8_t b, bool on) {
     if (b != 0 && b != 2) return;
-    static const char* const names[3] = { "DCC", "SM", "CDE" };
+    static const char* const names[3] = { "DCC", "SM", "Booster" };
     _rs[b] = BridgeRestart{};
     if (_bridgeOn[b] == on) return;
     _bridgeOn[b] = on;
@@ -368,16 +372,16 @@ void DccHal::_refreshGuardParams() {
     // New keys (not nf.inrush_ms / nf.meas_us): the meaning and the
     // defaults changed with the library, and an old stored 35ms must not
     // silently survive. Ranges are clamped here and in the guard.
-    uint32_t inrushMs = eepromStore().getUint32("nf.inrush_dur_ms", 10);
+    uint32_t inrushMs = eepromStore().getUint32("nf.inrush_dur_ms", CFG_NF_INRUSH_DUR_MS);
     if (inrushMs < 1)  inrushMs = 1;
     if (inrushMs > 50) inrushMs = 50;               // library maximum
-    uint8_t  tries    = eepromStore().getUint8 ("nf.inrush_tries",  3);
+    uint8_t  tries    = eepromStore().getUint8 ("nf.inrush_tries",  CFG_NF_INRUSH_TRIES);
     if (tries < 1)  tries = 1;
     if (tries > HBridgeGuard::MAX_TRIES) tries = HBridgeGuard::MAX_TRIES;
-    uint32_t verifyMs = eepromStore().getUint32("nf.verify_ms",      5);
+    uint32_t verifyMs = eepromStore().getUint32("nf.verify_ms", CFG_NF_VERIFY_MS);
     if (verifyMs < 1)   verifyMs = 1;
     if (verifyMs > 1000) verifyMs = 1000;
-    uint32_t curveUs  = eepromStore().getUint32("nf.curve_us",    1000);
+    uint32_t curveUs  = eepromStore().getUint32("nf.curve_us", CFG_NF_CURVE_US);
     if (curveUs < 200)    curveUs = 200;
     if (curveUs > 50000)  curveUs = 50000;
 
@@ -385,10 +389,13 @@ void DccHal::_refreshGuardParams() {
     _gp.maxTries = tries;
     _gp.verifyUs = verifyMs * 1000UL;
     _gp.measUs   = curveUs;
-    bool cde = eepromStore().getBool("sys.cde_enable", true);
+    // Booster bridge in use: LocoNet boosters and/or a CDE booster
+    // (they share the C/D output since Nov 2026)
+    bool cde = eepromStore().getBool("sys.boost_enable", CFG_SYS_BOOST_ENABLE)
+            || eepromStore().getBool("sys.cde_enable", CFG_SYS_CDE_ENABLE);
     if (cde != _cdeEnabled) {
         _cdeEnabled = cde;
-        _applyOutputs();        // CDE switched off on the website = CDE bridge to sleep
+        _applyOutputs();        // no booster in use on the website = booster bridge to sleep
     }
 
     // Power estimate: DCC and SM only. CDE drives a booster network,
@@ -396,14 +403,14 @@ void DccHal::_refreshGuardParams() {
     // RDS(on) HS+LS is a property of the chip, no longer a setting:
     // DRV8874 (DCC) 200 mOhm, DRV8876 (SM) 700 mOhm. The limit is set in
     // mA; the guard turns it into the equivalent chip dissipation.
-    _gpp[0].scaleMvA = eepromStore().getUint32("dcc.sense_mv_a", 499);
+    _gpp[0].scaleMvA = eepromStore().getUint32("dcc.sense_mv_a", CFG_DCC_SENSE_MV_A);
     _gpp[0].rdsMohm  = 200;
-    _gpp[0].limitMa  = eepromStore().getUint32("dcc.max_ma",    3500);
-    _gpp[0].shift    = eepromStore().getUint8 ("dcc.pwr_shift",    7);
-    _gpp[1].scaleMvA = eepromStore().getUint32("sm.sense_mv_a", 2490);
+    _gpp[0].limitMa  = eepromStore().getUint32("dcc.max_ma", CFG_DCC_MAX_MA);
+    _gpp[0].shift    = eepromStore().getUint8 ("dcc.pwr_shift",    CFG_DCC_PWR_SHIFT);
+    _gpp[1].scaleMvA = eepromStore().getUint32("sm.sense_mv_a", CFG_SM_SENSE_MV_A);
     _gpp[1].rdsMohm  = 700;
-    _gpp[1].limitMa  = eepromStore().getUint32("sm.max_ma",     1900);
-    _gpp[1].shift    = eepromStore().getUint8 ("sm.pwr_shift",     7);
+    _gpp[1].limitMa  = eepromStore().getUint32("sm.max_ma", CFG_SM_MAX_MA);
+    _gpp[1].shift    = eepromStore().getUint8 ("sm.pwr_shift",     CFG_SM_PWR_SHIFT);
     _gpp[2].limitMa  = 0;
 }
 
@@ -446,8 +453,8 @@ void DccHal::_updateGuards() {
     // nFAULT pin (SM showed single 23-50us pulses during DCC shorts).
     //   - SM only while programming (service mode); then the main outputs
     //     are off, so DCC and CDE do not take part.
-    //   - otherwise DCC, plus CDE when sys.cde_enable is on (no booster
-    //     connected = floating pin); a bridge switched off (short or web
+    //   - otherwise DCC, plus the booster bridge when it is in use
+    //     (sys.boost_enable or sys.cde_enable; none = floating pin); a bridge switched off (short or web
     //     interface) does not take part. Since Oct 22 the bridges not in
     //     use also sleep (_applyOutputs()), so they give no nFAULT at all;
     //     this mask stays as the second line of defence.
@@ -516,21 +523,10 @@ bool DccHal::bridgeActive(uint8_t b) const {
 //  comparison _checkCdeShort() depends on. Called once here, before
 //  the first analogRead() in loop(), rather than repeatedly in
 //  _checkCdeShort() itself, since the pad's pull configuration is not
-//  expected to reset itself between reads. (Note: GP4/
-//  _pinRailSync is deliberately NOT configured as a manual enable pin on
-//  this hardware revision — see setPower() and the
-//  enable_additional_DCC_output() call below for how it is actually
-//  used.)
+//  expected to reset itself between reads.
 //
 //  Calls _applySwitchMode() to configure the DCC scheduler's turnout
-//  addressing (offset/linearity) from EEPROM — this must happen
-//  before enabling the additional DCC output below, since that
-//  relies on the scheduler already being set up.
-//
-//  Enables the third, PIO-driven DCC output on GP4 (_pinRailSync), used as
-//  RailSync for LocoNet boosters, via the library's
-//  enable_additional_DCC_output(). This call MUST happen AFTER the
-//  scheduler has been initialised (_applySwitchMode() → _dcc.setup()).
+//  addressing (offset/linearity) from EEPROM.
 //
 //  Marks track power as off and initialisation as successful, then
 //  registers _onCommand() as this module's CommandBus handler on
@@ -576,7 +572,7 @@ void DccHal::begin() {
     _srcSm.attachIsr(_onSmFaultChange);
     _srcCde.attachIsr(_onCdeFaultChange);
 
-    static const char* const kBridgeNames[HBridgeGuard::NB] = { "DCC", "SM", "CDE" };
+    static const char* const kBridgeNames[HBridgeGuard::NB] = { "DCC", "SM", "Booster" };
     HBridgeGuard::Hooks hk;
     hk.startInrush   = DccHal::_guardStartInrush;
     hk.inrushRunning = DccHal::_guardInrushRunning;
@@ -604,10 +600,9 @@ void DccHal::begin() {
                          millis(), (unsigned)_pinPh, (unsigned)_pinEn);
     }
 
-    // Third, PIO-driven DCC output without RailCom on GP4, used as
-    // RailSync for LocoNet boosters. Must be called AFTER the
-    // scheduler has been initialised (_applySwitchMode() → _dcc.setup()).
-    _dcc.enable_additional_DCC_output(_pinRailSync);
+    // (The third, PIO-driven RailSync output on GPIO34 is gone, Nov 2026:
+    // the LocoNet boosters now take their DCC from the booster bridge,
+    // the same C/D output as the CDE booster.)
 
     _power  = false;
     _initOk = true;
@@ -651,11 +646,11 @@ void DccHal::_applySwitchMode() {
 
     // Inject scheduler config from EepromStore, overriding internal EEPROM reads
     DCCPacketScheduler::ExternalConfig extCfg;
-    extCfg.railcom      = (int8_t)eepromStore().getBool("dcc.railcom");
-    extCfg.progReadMode = (int8_t)eepromStore().getUint8("dcc.progreadmode");
-    extCfg.progRepeat   = (int16_t)eepromStore().getUint8("dcc.progrepeat");
-    extCfg.rstSRepeat   = (int16_t)eepromStore().getUint8("dcc.rstsrepeat");
-    extCfg.rstCRepeat   = (int16_t)eepromStore().getUint8("dcc.rstcrepeat");
+    extCfg.railcom      = (int8_t)eepromStore().getBool("dcc.railcom", CFG_DCC_RAILCOM);
+    extCfg.progReadMode = (int8_t)eepromStore().getUint8("dcc.progreadmode", CFG_DCC_PROGREADMODE);
+    extCfg.progRepeat   = (int16_t)eepromStore().getUint8("dcc.progrepeat", CFG_DCC_PROGREPEAT);
+    extCfg.rstSRepeat   = (int16_t)eepromStore().getUint8("dcc.rstsrepeat", CFG_DCC_RSTSREPEAT);
+    extCfg.rstCRepeat   = (int16_t)eepromStore().getUint8("dcc.rstcrepeat", CFG_DCC_RSTCREPEAT);
     _dcc.setExternalConfig(extCfg);
 
     uint8_t trnFmt;
@@ -747,8 +742,7 @@ void DccHal::loop() {
     _updateGuards();
 
     if (_serviceModeRequested) {
-        uint32_t timeoutMs = eepromStore().getUint32("dcc.svc_timeout_ms",
-                                                       SERVICE_MODE_TIMEOUT_MS);
+        uint32_t timeoutMs = eepromStore().getUint32("dcc.svc_timeout_ms", CFG_DCC_SVC_TIMEOUT_MS);
         if (millis() - _serviceModeStartMs > timeoutMs) {
             _exitServiceMode(false, 0, 0);
         }
@@ -813,7 +807,7 @@ void DccHal::_onCommand(const Command& cmd) {
 
 // ─────────────────────────────────────────────────────────────
 //  _applyOutputs() — drives the three ACTIVE (nSLEEP) pins from the
-//  current state: power, programming, sys.cde_enable and the per-bridge
+//  current state: power, programming, booster bridge in use and the per-bridge
 //  on/off. See the declaration in dcc_hal.h.
 //
 //  (HW_LN_ENABLE used to be driven here too, for the LocoNet
@@ -888,7 +882,7 @@ void DccHal::_exitServiceMode(bool ok, uint16_t cv, uint8_t value) {
 //  (before, it also carried running power so a loco could drive onto
 //  the programming siding; dropped: a sleeping bridge gives no nFAULT
 //  from supply dips). DCC and CDE are active while not programming,
-//  CDE only with sys.cde_enable, and each only while not switched off
+//  the booster bridge only when in use, and each only while not switched off
 //  by a short or the web interface; a power-on switches both on again.
 //  Programming On Main (POM) does not switch anything: POM packets are
 //  addressed to one loco. Genuine service-mode packets are broadcast,
@@ -941,12 +935,6 @@ void DccHal::setPower(bool on) {
     // publication on every toggle — removed.
     _dcc.setpower(on ? ON : OFF, true);
     _applyOutputs();
-    // GP4 (_pinRailSync) is NO LONGER a manual H-bridge enable on this
-    // hardware revision (the H-bridge is driven purely via DCC +
-    // PH/EN, GPIO33/32). GP4 is now a third, PIO-driven DCC
-    // output without RailCom, used as RailSync for LocoNet boosters
-    // (see begin() — enable_additional_DCC_output()). A digitalWrite()
-    // here would disturb that PIO drive, so it is deliberately omitted.
     gOled.showPower(on);
     if (on) gLeds.onPowerOn();
     else    gLeds.onPowerOff();
@@ -1184,7 +1172,7 @@ void DccHal::setFunction(uint16_t addr, uint8_t fn, bool state) {
 //  Pulses the DCC traffic LED and publishes an ACCESSORY_STATE event.
 // ─────────────────────────────────────────────────────────────
 void DccHal::setAccessory(uint16_t addr, uint8_t output, bool active) {
-    bool invert = eepromStore().getBool("sys.turnout_invert", true);
+    bool invert = eepromStore().getBool("sys.turnout_invert", CFG_SYS_TURNOUT_INVERT);
     bool state  = invert ? (output == 0) : (output != 0);
     _dcc.setBasicAccessoryPos(addr, state, active);
     gLeds.onDccTraffic();

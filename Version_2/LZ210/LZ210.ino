@@ -90,8 +90,23 @@
 //
 //  !! FACTORY RESET: uncomment the line below, flash, reboot !!
 //  !! Then immediately comment it out again and reflash       !!
+//  All settings go back to the values in configurationdefaults.h
+//  (network address, DHCP, ...). The debug port shows the result.
 //#define FACTORY_RESET
 
+#include "configurationdefaults.h"   // default value of every setting — the one place to change them
+
+// ── Flash file system check ──────────────────────────────────
+// The settings live in the LittleFS file system. Built with a Flash
+// Size option without FS (Tools -> Flash Size -> "... (no FS)"),
+// nothing can be stored: the board then runs on the defaults only,
+// a factory reset does nothing, and the settings already in flash
+// are neither read nor changed (Nov 2026: laptop with a different
+// IDE setting than at home). The core passes FS_START/FS_END; they
+// are equal when there is no file system.
+#if defined(FS_START) && defined(FS_END) && (FS_START == FS_END)
+#error "No flash file system: choose Tools -> Flash Size with FS (the same option on every computer), otherwise no settings are stored"
+#endif
 #include "src/module_arch.h"
 #include "src/version.h"
 #include "src/hardware_config.h"
@@ -133,7 +148,7 @@ NetGuard gNetGuard;
 // re-listen by themselves (Ethernet library, on their next accept()).
 static void _netReopen(const char* hostname) {
     if (hostname && hostname[0]) EthernetBonjour.begin(hostname);   // keeps its service records
-    if (eepromStore().getBool("z21.enable", true)) gZ21Lan.reopenUdp();
+    if (eepromStore().getBool("z21.enable", CFG_Z21_ENABLE)) gZ21Lan.reopenUdp();
 }
 
 // gCore0Ready — set true at the very end of setup() (core0), after
@@ -305,7 +320,7 @@ pinMode(HW_EXT_GPIO_7, OUTPUT);
     // settings once this fires — an inherent limitation of changing a
     // serial port's own settings while it's the thing you're watching
     // the boot log through.
-    uint32_t dbgBaud = eepromStore().getUint32("dbg.baud", 115200);
+    uint32_t dbgBaud = eepromStore().getUint32("dbg.baud", CFG_DBG_BAUD);
     if (dbgBaud != 115200) {
         Serial2.end();
         Serial2.begin(dbgBaud, serialConfigFromEeprom("dbg"));
@@ -314,10 +329,21 @@ pinMode(HW_EXT_GPIO_7, OUTPUT);
     // ── Factory reset check ──────────────────────────────────
     // Uncomment #define FACTORY_RESET at the top of this file,
     // flash, reboot. Then immediately comment it out again.
+    // Same as the web interface's Factory Reset: every setting back to
+    // its default from configurationdefaults.h, and written to flash
+    // right away (overwrites the stored file). Previously the file was
+    // deleted with clearStorage(), which also unmounted the file system,
+    // so nothing could be stored for the rest of that session.
     #ifdef FACTORY_RESET
-    EepromStore::instance().clearStorage();   // delete the stored config file
-    EepromStore::instance().resetToDefaults(); // reset _params back to their defaults
-    traceSerial.println("*** FACTORY RESET conducted — default IP 192.168.0.200 ***\r\n");
+    EepromStore::instance().resetToDefaults();
+    if (EepromStore::instance().commit()) {
+        traceSerial.print("*** FACTORY RESET conducted - DHCP ");
+        traceSerial.print(CFG_NET_DHCP ? "on, fallback IP " : "off, IP ");
+        traceSerial.print(CFG_NET_IP);
+        traceSerial.println(" ***\r\n");
+    } else {
+        traceSerial.println("*** FACTORY RESET FAILED - settings could not be written to flash ***\r\n");
+    }
     #endif
 
     // Turnout state (gAccessories[]) is in-memory only now — no
@@ -353,11 +379,11 @@ pinMode(HW_EXT_GPIO_7, OUTPUT);
     // Protocols switched off on the web interface: never begun, never
     // looped, no EventBus handler — and therefore no W5500 socket.
     // Read once at boot; a change needs a restart.
-    if (!eepromStore().getBool("lenz.enable", true)) {
+    if (!eepromStore().getBool("lenz.enable", CFG_LENZ_ENABLE)) {
         gLenzLan.setEnabled(false);
         traceSerial.println("LenzLan: disabled (lenz.enable = off), no socket opened");
     }
-    if (!eepromStore().getBool("z21.enable", true)) {
+    if (!eepromStore().getBool("z21.enable", CFG_Z21_ENABLE)) {
         gZ21Lan.setEnabled(false);
         traceSerial.println("Z21Lan: disabled (z21.enable = off), no socket opened");
     }
@@ -423,7 +449,7 @@ pinMode(HW_EXT_GPIO_7, OUTPUT);
     // registered and begin()-called by this point (registry().add(&gDccHal)
     // and registry().beginCore0() above), so its CommandBus handler is
     // already listening.
-    uint8_t startupPower = eepromStore().getUint8("dcc.startup_power", 0);
+    uint8_t startupPower = eepromStore().getUint8("dcc.startup_power", CFG_DCC_STARTUP_POWER);
     if (startupPower == 1) {
         // Same flag updates handlePowerOn() (xpressnet_handler.cpp)
         // does before dispatching, so this boot-time power-on is
@@ -464,7 +490,7 @@ pinMode(HW_EXT_GPIO_7, OUTPUT);
     // full explanation. get() works standalone with its own fallback
     // default regardless of registration order, so it's safe to read
     // here even though that register() call happens later, on core1.
-    gCentrale.sv[0] = eepromStore().getUint8("xn.li_address", 1);
+    gCentrale.sv[0] = eepromStore().getUint8("xn.li_address", CFG_XN_LI_ADDRESS);
     gCore0Ready = true;
     __dmb();
 
@@ -547,7 +573,7 @@ static void _checkCore1Stall() {
     uint32_t now = millis();
     if (now - sLimitReadMs >= 2000) {       // EEPROM read is a table lookup; not every pass
         sLimitReadMs = now;
-        sLimitMs = eepromStore().getUint16("sys.core1_stall_ms", 2000);
+        sLimitMs = eepromStore().getUint16("sys.core1_stall_ms", CFG_SYS_CORE1_STALL_MS);
     }
     if (!gCore1Running || sLimitMs == 0) return;
 
@@ -708,11 +734,11 @@ void setup1() {
     byte storedMac[6];
     _loadNetworkConfig(storedMac);
 
-    bool useDhcp = eepromStore().getBool("net.dhcp", true);
+    bool useDhcp = eepromStore().getBool("net.dhcp", CFG_NET_DHCP);
     IPAddress ip, gateway, subnet;
-    ip.fromString     (eepromStore().getString("net.ip",      "192.168.0.200"));
-    gateway.fromString(eepromStore().getString("net.gateway", "192.168.0.1"));
-    subnet.fromString (eepromStore().getString("net.subnet",  "255.255.255.0"));
+    ip.fromString     (eepromStore().getString("net.ip", CFG_NET_IP));
+    gateway.fromString(eepromStore().getString("net.gateway", CFG_NET_GATEWAY));
+    subnet.fromString (eepromStore().getString("net.subnet", CFG_NET_SUBNET));
 
     traceSerial.print("Initialize Ethernet... \r\n");
     if (useDhcp) {
@@ -732,6 +758,15 @@ void setup1() {
     }
     traceSerial.println(Ethernet.localIP());
 
+    // ADDRESS ON THE OLED (power screen), so it can be read on the layout
+    {
+        IPAddress a = Ethernet.localIP();
+        char txt[20];
+        if (a == IPAddress(0, 0, 0, 0)) snprintf(txt, sizeof(txt), "geen IP");
+        else snprintf(txt, sizeof(txt), "%u.%u.%u.%u", a[0], a[1], a[2], a[3]);
+        gOled.setNetwork(txt, gEthernetUsesDhcp);
+    }
+
     // W5500 TCP retransmission: give up on a peer that does not ACK
     // after ~1.4s instead of the chip default ~100s (200ms doubling,
     // 8 retries). With the default, a PC that went to sleep kept core1
@@ -743,16 +778,16 @@ void setup1() {
     Ethernet.setRetransmissionTimeout(200);
     Ethernet.setRetransmissionCount(2);
 
-    const char* hostname = eepromStore().getString("net.hostname", "tmc-centrale");
+    const char* hostname = eepromStore().getString("net.hostname", CFG_NET_HOSTNAME);
     if (hostname == nullptr || strlen(hostname) == 0) hostname = "tmc-centrale";
     gNetGuard.begin(storedMac, Ethernet.localIP() != IPAddress(0,0,0,0) ? hostname : "");
 
     if (Ethernet.localIP() != IPAddress(0,0,0,0)) {
         EthernetBonjour.begin(hostname);
         // Advertise the Z21 service only when Z21 is actually running.
-        if (eepromStore().getBool("z21.enable", true))
+        if (eepromStore().getBool("z21.enable", CFG_Z21_ENABLE))
             EthernetBonjour.addServiceRecord("TMC Centrale._z21",
-                                             eepromStore().getUint16("z21.port", 21105),
+                                             eepromStore().getUint16("z21.port", CFG_Z21_PORT),
                                              MDNSServiceUDP);
         traceSerial.print("mDNS: "); traceSerial.print(hostname); traceSerial.println(".local \r\n");
     } else {
@@ -793,7 +828,7 @@ void loop1() {
     EthernetBonjour.run();
     registry().loopCore1();
     CrashDiag::crumb(1, CrashDiag::ST_NETGUARD);
-    gNetGuard.loop(eepromStore().getBool("net.wd_enable", true), _netReopen);
+    gNetGuard.loop(eepromStore().getBool("net.wd_enable", CFG_NET_WD_ENABLE), _netReopen);
     CrashDiag::crumb(1, CrashDiag::ST_LOOP_END);
     gCore1Running = true;   // arms core0's stall check (_checkCore1Stall)
 
@@ -838,33 +873,39 @@ void loop1() {
 // ─────────────────────────────────────────────────────────────
 void _registerDefaultParams() {
     auto& store = eepromStore();
-    store.registerString("net.mac",      "DE:AD:BE:EF:FE:ED", 18, 0);
-    store.registerString("net.hostname", "tmc-centrale",       32, 0);
-    store.registerString("net.ip",       "192.168.0.200",      16, 0);
-    store.registerString("net.gateway",  "192.168.0.1",        16, 0);
+    store.registerString("net.mac",      CFG_NET_MAC, 18, 0);
+    store.registerString("net.hostname", CFG_NET_HOSTNAME,       32, 0);
+    store.registerString("net.ip",       CFG_NET_IP,      16, 0);
+    store.registerString("net.gateway",  CFG_NET_GATEWAY,        16, 0);
 
     // System — CDE booster short-circuit response
     static const char* const kCdeModeOpts[] = {
-        "Command Station off (power-off + LocoNet GPOFF)",   // 0 = current default
-        "Booster Local (Command Station On)",        // 1 = passive
+        "Everything off (power-off + LocoNet GPOFF)",          // 0 = default
+        "Only the boosters (command station stays on)",       // 1 = booster local
         nullptr
     };
-    store.registerEnum("sys.cde_mode", 0, 0, kCdeModeOpts);
+    store.registerEnum("sys.cde_mode", 0, CFG_SYS_CDE_MODE, kCdeModeOpts);
     // Whether a CDE booster is actually connected — see
     // _checkCdeShort()'s own comment in dcc_hal.cpp for why this
     // exists: with no booster wired up, the E-signal floats/reads
     // permanently low, which would otherwise trip a false, never-
     // clearing short-circuit detection continuously.
-    store.registerBool("sys.cde_enable", false, ModuleId::DCC_HAL);
+    store.registerBool("sys.cde_enable", CFG_SYS_CDE_ENABLE, ModuleId::DCC_HAL);
+    // LocoNet boosters connected. Since Nov 2026 the LocoNet boosters get
+    // their DCC from the same H-bridge (C/D output) as the CDE booster —
+    // the separate RailSync driver (GPIO34) is gone. The booster bridge
+    // runs when this OR sys.cde_enable is on; sys.cde_enable itself only
+    // adds the E-signal short detection of a CDE booster.
+    store.registerBool("sys.boost_enable", CFG_SYS_BOOST_ENABLE, ModuleId::DCC_HAL);
     // Turnout output-bit inversion — wiring-dependent, per RCN-213/Z21
     // spec (neither dictates a straight/thrown meaning for the R-bit).
     // Default true matches the historically-tuned behaviour for Rob's
     // home layout; the separately-tested TMC layout needs this off.
     // See DccHal::setAccessory()'s own comment in dcc_hal.cpp.
-    store.registerBool("sys.turnout_invert", true, ModuleId::DCC_HAL);
+    store.registerBool("sys.turnout_invert", CFG_SYS_TURNOUT_INVERT, ModuleId::DCC_HAL);
     // Core0 cuts track power when core1 (all networking) shows no sign
     // of life for this long — see _checkCore1Stall(). 0 = off.
-    store.registerUint16("sys.core1_stall_ms", 2000, ModuleId::DCC_HAL);
+    store.registerUint16("sys.core1_stall_ms", CFG_SYS_CORE1_STALL_MS, ModuleId::DCC_HAL);
     // Voltage threshold (mV) — an analogRead()-derived reading below
     // this is considered a short circuit. Replaced an earlier, purely
     // digital (digitalRead()) threshold entirely: the fault voltage
@@ -872,33 +913,33 @@ void _registerDefaultParams() {
     // region (~1.8-1.9V measured, Rob), which digitalRead() couldn't
     // reliably distinguish from normal operation. See CDE_SHORT_MV's
     // comment in dcc_hal.h.
-    store.registerUint16("sys.cde_short_mv", 1950, ModuleId::DCC_HAL);
-    store.registerUint16("sys.cde_short_us", 500, ModuleId::DCC_HAL); // short-circuit duration threshold on the E-line, was a fixed 500µs
+    store.registerUint16("sys.cde_short_mv", CFG_SYS_CDE_SHORT_MV, ModuleId::DCC_HAL);
+    store.registerUint16("sys.cde_short_us", CFG_SYS_CDE_SHORT_US, ModuleId::DCC_HAL); // short-circuit duration threshold on the E-line, was a fixed 500µs
     // Recovery-confirm debounce (µs) — how long the E-line's voltage
     // must read above sys.cde_short_mv before a fault is considered
     // genuinely cleared, rather than one of the brief spikes seen
     // during an ongoing short (Rob, LSA). See CDE_CLEAR_US's comment
     // in dcc_hal.h.
-    store.registerUint16("sys.cde_clear_us", 30, ModuleId::DCC_HAL);
+    store.registerUint16("sys.cde_clear_us", CFG_SYS_CDE_CLEAR_US, ModuleId::DCC_HAL);
     // Startup grace period (ms) — see CDE_STARTUP_GRACE_MS's comment
     // in dcc_hal.h for why this exists: the booster only becomes
     // active once it sees DCC, and takes a moment to lock onto it,
     // during which the E-line reads continuously low (was tripping a
     // false short-circuit on every power-on).
-    store.registerUint16("sys.cde_grace_ms", 300, ModuleId::DCC_HAL);
-    store.registerString("net.subnet",   "255.255.255.0",      16, 0);
-    store.registerBool  ("net.dhcp",     true,                     0);
+    store.registerUint16("sys.cde_grace_ms", CFG_SYS_CDE_GRACE_MS, ModuleId::DCC_HAL);
+    store.registerString("net.subnet",   CFG_NET_SUBNET,      16, 0);
+    store.registerBool("net.dhcp",     CFG_NET_DHCP,                     0);
     // Protocol on/off — applied at boot only (restart to change). A
     // disabled protocol opens no W5500 socket at all (the chip has
     // only 8). Web interface and mDNS are basic networking and always on.
-    store.registerBool  ("lenz.enable",  true,  ModuleId::LENZ_LAN);
-    store.registerUint16("lenz.port",    5550,  ModuleId::LENZ_LAN);
-    store.registerUint8 ("lenz.maxconn", 8,     ModuleId::LENZ_LAN);
+    store.registerBool("lenz.enable",  CFG_LENZ_ENABLE,  ModuleId::LENZ_LAN);
+    store.registerUint16("lenz.port",    CFG_LENZ_PORT,  ModuleId::LENZ_LAN);
+    store.registerUint8("lenz.maxconn", CFG_LENZ_MAXCONN,     ModuleId::LENZ_LAN);
     // Client inactivity timeout (seconds) — see LENZ_LAN_TIMEOUT_DEFAULT_MS
     // in lenz_lan.h for why this became configurable (Rob: Rocrail
     // repeatedly disconnecting while idle, needing a longer margin
     // than the previous fixed 30s).
-    store.registerUint16("xn.lan_timeout_s", 60, ModuleId::LENZ_LAN);
+    store.registerUint16("xn.lan_timeout_s", CFG_XN_LAN_TIMEOUT_S, ModuleId::LENZ_LAN);
     // What to do when a LenzLAN client (Rocrail) disappears without
     // closing its connection — see LenzLan::_onClientLost().
     static const char* const kLanLostOpts[] = {
@@ -910,18 +951,18 @@ void _registerDefaultParams() {
     // W5500 watchdog (src/net_guard.h): check the network chip every
     // second, hardware-reset and re-initialise it when it stops answering
     // or has lost its configuration.
-    store.registerBool  ("net.wd_enable", true, ModuleId::LENZ_LAN);
-    store.registerEnum("xn.lan_lost_action", ModuleId::LENZ_LAN, 1, kLanLostOpts);
-    store.registerBool  ("z21.enable",   true,  ModuleId::Z21_LAN);   // boot only, see lenz.enable
-    store.registerUint16("z21.port",     21105, ModuleId::Z21_LAN);
+    store.registerBool("net.wd_enable", CFG_NET_WD_ENABLE, ModuleId::LENZ_LAN);
+    store.registerEnum("xn.lan_lost_action", ModuleId::LENZ_LAN, CFG_XN_LAN_LOST_ACTION, kLanLostOpts);
+    store.registerBool("z21.enable",   CFG_Z21_ENABLE,  ModuleId::Z21_LAN);   // boot only, see lenz.enable
+    store.registerUint16("z21.port",     CFG_Z21_PORT, ModuleId::Z21_LAN);
     // Client inactivity timeout (seconds) — see Z21_CLIENT_TIMEOUT_DEFAULT_MS
     // in z21_lan.h for why 60s specifically (the official Z21 LAN
     // Protocol Specification's own required client keep-alive
     // interval).
-    store.registerUint16("z21.client_timeout_s", 60, ModuleId::Z21_LAN);
-    store.registerUint8 ("dcc.steps",       128,  ModuleId::DCC_HAL);
-    store.registerBool  ("dcc.railcom",     false,ModuleId::DCC_HAL);
-    store.registerUint16("dcc.shortma",     2000, ModuleId::DCC_HAL);
+    store.registerUint16("z21.client_timeout_s", CFG_Z21_CLIENT_TIMEOUT_S, ModuleId::Z21_LAN);
+    store.registerUint8("dcc.steps",       CFG_DCC_STEPS,  ModuleId::DCC_HAL);
+    store.registerBool("dcc.railcom",     CFG_DCC_RAILCOM,ModuleId::DCC_HAL);
+    store.registerUint16("dcc.shortma",     CFG_DCC_SHORTMA, ModuleId::DCC_HAL);
     // Power state at boot — 0=off (long-standing default, matches the
     // physical reality that DCC output hasn't been enabled yet at
     // that point), 1=on. See setup()'s own comment for how this is
@@ -930,22 +971,22 @@ void _registerDefaultParams() {
     static const char* const kStartupPowerOpts[] = {
         "Power off (default)", "Power on", nullptr
     };
-    store.registerEnum("dcc.startup_power", ModuleId::DCC_HAL, 0, kStartupPowerOpts);
-    store.registerUint8 ("dcc.progreadmode",3,    ModuleId::DCC_HAL); // 0=off,1=bit,2=byte,3=both
-    store.registerUint8 ("dcc.progrepeat",  18,   ModuleId::DCC_HAL); // 7-64
-    store.registerUint8 ("dcc.rstsrepeat",  25,   ModuleId::DCC_HAL); // 25-255
-    store.registerUint8 ("dcc.rstcrepeat",  6,    ModuleId::DCC_HAL); // 6-64
+    store.registerEnum("dcc.startup_power", ModuleId::DCC_HAL, CFG_DCC_STARTUP_POWER, kStartupPowerOpts);
+    store.registerUint8("dcc.progreadmode",CFG_DCC_PROGREADMODE,    ModuleId::DCC_HAL); // 0=off,1=bit,2=byte,3=both
+    store.registerUint8("dcc.progrepeat",  CFG_DCC_PROGREPEAT,   ModuleId::DCC_HAL); // 7-64
+    store.registerUint8("dcc.rstsrepeat",  CFG_DCC_RSTSREPEAT,   ModuleId::DCC_HAL); // 25-255
+    store.registerUint8("dcc.rstcrepeat",  CFG_DCC_RSTCREPEAT,    ModuleId::DCC_HAL); // 6-64
     // v2 hardware: max duration (ms) of a service-mode CV read/write
     // session before it is force-closed with no result — see
     // DccHal::loop()/_exitServiceMode() in dcc_hal.cpp.
-    store.registerUint32("dcc.svc_timeout_ms", SERVICE_MODE_TIMEOUT_MS, ModuleId::DCC_HAL);
+    store.registerUint32("dcc.svc_timeout_ms", CFG_DCC_SVC_TIMEOUT_MS, ModuleId::DCC_HAL);
     // v2 hardware: per-bridge ACK-detection threshold in millivolts —
     // depends on which H-bridge chip variant is populated (DRV8874 vs
     // DRV8876), so configurable per board rather than a single fixed
     // constant. See dcc_current_monitor.h/dcc_hal.h.
-    store.registerUint16("dcc.ack_mv", 67,  ModuleId::DCC_HAL);
-    store.registerUint16("sm.ack_mv",  160, ModuleId::DCC_HAL);
-    store.registerUint16("cde.ack_mv", 160, ModuleId::DCC_HAL);
+    store.registerUint16("dcc.ack_mv", CFG_DCC_ACK_MV,  ModuleId::DCC_HAL);
+    store.registerUint16("sm.ack_mv",  CFG_SM_ACK_MV, ModuleId::DCC_HAL);
+    store.registerUint16("cde.ack_mv", CFG_CDE_ACK_MV, ModuleId::DCC_HAL);
     // v2 hardware: the RP2350's own ADC reference voltage, in
     // millivolts, as actually measured on this specific board's 3V3
     // rail (which feeds the ADC) — used by PowerRailMonitor to convert
@@ -957,7 +998,7 @@ void _registerDefaultParams() {
     // kept at the nominal 3300 so an unconfigured board still behaves
     // as before; set this to the actual measured 3V3 rail voltage per
     // board for accurate readings.
-    store.registerUint16("pwr.vref_mv", 3300, ModuleId::POWER_MONITOR);
+    store.registerUint16("pwr.vref_mv", CFG_PWR_VREF_MV, ModuleId::POWER_MONITOR);
     // Turnout addressing
     static const char* const kSwitchSchemaOpts[] = {
         "ROCO", "IB / Intellibox", "Lenz", nullptr
@@ -965,12 +1006,12 @@ void _registerDefaultParams() {
     static const char* const kSwitchFormatOpts[] = {
         "Lineair", "Non-lineair", nullptr
     };
-    store.registerEnum("dcc.swschema", ModuleId::DCC_HAL, 0, kSwitchSchemaOpts);
-    store.registerEnum("dcc.swformat", ModuleId::DCC_HAL, 0, kSwitchFormatOpts);
-    store.registerBool ("xn.sw_broadcast", true, ModuleId::LENZ_LAN); // 0x42 broadcast after a turnout command
+    store.registerEnum("dcc.swschema", ModuleId::DCC_HAL, CFG_DCC_SWSCHEMA, kSwitchSchemaOpts);
+    store.registerEnum("dcc.swformat", ModuleId::DCC_HAL, CFG_DCC_SWFORMAT, kSwitchFormatOpts);
+    store.registerBool("xn.sw_broadcast", CFG_XN_SW_BROADCAST, ModuleId::LENZ_LAN); // 0x42 broadcast after a turnout command
     // RS-485: answer a 0x52 turnout command with the same command
     // (Roco/Z21 behaviour, needed by the MultiMaus turnout icon).
-    store.registerBool("xn.rs485_sw_echo", true, ModuleId::XPRESSNET_RS485);
+    store.registerBool("xn.rs485_sw_echo", CFG_XN_RS485_SW_ECHO, ModuleId::XPRESSNET_RS485);
     // XpressNet command station identification
     static const char* const kXnVersionOpts[] = {
         "v3.2 (LZV100)", "v3.6 (LZV100)", "v4.0 (TMC)", nullptr
@@ -978,8 +1019,8 @@ void _registerDefaultParams() {
     static const char* const kXnKennungOpts[] = {
         "0x00 (LZ100)", "0x10 (Roco MultiMaus)", nullptr
     };
-    store.registerEnum("xn.version", ModuleId::LENZ_LAN, 1, kXnVersionOpts); // default v3.6
-    store.registerEnum("xn.kennung", ModuleId::LENZ_LAN, 0, kXnKennungOpts); // default LZ100
+    store.registerEnum("xn.version", ModuleId::LENZ_LAN, CFG_XN_VERSION, kXnVersionOpts); // default v3.6
+    store.registerEnum("xn.kennung", ModuleId::LENZ_LAN, CFG_XN_KENNUNG, kXnKennungOpts); // default LZ100
     // Interface device address (XpressNet SV1) — read via 0xF2/0x01
     // ("determine interface device address", e.g. by Rocrail) and
     // writable via the XpressNet SV-write command (0x63). Previously
@@ -987,23 +1028,23 @@ void _registerDefaultParams() {
     // corrected to 1 only by handleSVWrite()'s own range-check
     // fallback) — now persisted, and settable directly here too.
     // Valid range matches that same fallback check: 1-31.
-    store.registerUint8("xn.li_address", 1, ModuleId::LENZ_LAN);
-    store.registerBool  ("rs485.enable", true,  ModuleId::XPRESSNET_RS485);
+    store.registerUint8("xn.li_address", CFG_XN_LI_ADDRESS, ModuleId::LENZ_LAN);
+    store.registerBool("rs485.enable", CFG_RS485_ENABLE,  ModuleId::XPRESSNET_RS485);
     // See XN_PRESENCE_TIMEOUT_MS's comment in xpressnet_rs485.h for
     // the full rationale and the tradeoff this balances. Default
     // 10000ms — comfortably above the ~7-8s worst-case silence
     // observed (Rob, LSA: an LH100 recovering from its own internal
     // emergency-stop state), without being needlessly generous at
     // other present handhelds' expense.
-    store.registerUint32("rs485.presence_to_ms", 10000, ModuleId::XPRESSNET_RS485);
-    store.registerBool  ("rsbus.enable", true,  ModuleId::RS_BUS_HAL);
+    store.registerUint32("rs485.presence_to_ms", CFG_RS485_PRESENCE_TO_MS, ModuleId::XPRESSNET_RS485);
+    store.registerBool("rsbus.enable", CFG_RSBUS_ENABLE,  ModuleId::RS_BUS_HAL);
     // Delta filtering: newer feedback decoders already only report on a
     // genuine change themselves, making our own filter redundant for
     // them; older decoders can report unconditionally on every poll, in
     // which case this filter prevents flooding connected clients.
     // Configurable via the web interface's RS-Bus panel — see
     // RsBusHal::loop().
-    store.registerBool  ("rsbus.delta_filter", true, ModuleId::RS_BUS_HAL);
+    store.registerBool("rsbus.delta_filter", CFG_RSBUS_DELTA_FILTER, ModuleId::RS_BUS_HAL);
     // Watchdog: re-initialises the RS-Bus PIO receiver if no genuine
     // poll result has been seen for this long while track power is on
     // — 0 disables it entirely. Configurable via the web interface's
@@ -1011,12 +1052,12 @@ void _registerDefaultParams() {
     // was originally missing (Rob: the web field showed only its own
     // label/hint text, no actual input — _printField() silently
     // renders nothing for a key findParam() doesn't know about).
-    store.registerUint16("rsbus.watchdog_s", 15, ModuleId::RS_BUS_HAL);
+    store.registerUint16("rsbus.watchdog_s", CFG_RSBUS_WATCHDOG_S, ModuleId::RS_BUS_HAL);
     // Whether the feedback table is cleared when track power is
     // switched off — see RsBusHal::onEvent()'s own comment for the
     // full rationale. Default false: keep the last-known state,
     // matching this project's original (pre-configurable) behaviour.
-    store.registerBool  ("rsbus.clear_on_power", false, ModuleId::RS_BUS_HAL);
+    store.registerBool("rsbus.clear_on_power", CFG_RSBUS_CLEAR_ON_POWER, ModuleId::RS_BUS_HAL);
     // nFAULT guard — see hbridge_guard.h. Since library v1.2.1 (PH/EN,
     // IMODE quad-level 1) every nFAULT is an OCP and starts an inrush
     // straight from the nFAULT interrupt, for all three bridges (they
@@ -1030,10 +1071,10 @@ void _registerDefaultParams() {
     // The removed nf.ignore_us/watch_ms/verify_edges/skip_other/
     // inrush_itrip/itrip_max_ms/burst_n/pon_grace_ms/burst_ms/inrush_ms/
     // meas_us are simply ignored if still in the stored settings.
-    store.registerUint32("nf.inrush_dur_ms", 10,   ModuleId::DCC_HAL);
-    store.registerUint8 ("nf.inrush_tries",  3,    ModuleId::DCC_HAL);
-    store.registerUint32("nf.verify_ms",     5,    ModuleId::DCC_HAL);
-    store.registerUint32("nf.curve_us",      1000, ModuleId::DCC_HAL);
+    store.registerUint32("nf.inrush_dur_ms", CFG_NF_INRUSH_DUR_MS,   ModuleId::DCC_HAL);
+    store.registerUint8("nf.inrush_tries",  CFG_NF_INRUSH_TRIES,    ModuleId::DCC_HAL);
+    store.registerUint32("nf.verify_ms",     CFG_NF_VERIFY_MS,    ModuleId::DCC_HAL);
+    store.registerUint32("nf.curve_us",      CFG_NF_CURVE_US, ModuleId::DCC_HAL);
     // After a SHORT: wait, then switch the track on again, at most
     // restart_max times (0 = never automatically). A manual power-on
     // starts the count over.
@@ -1042,13 +1083,14 @@ void _registerDefaultParams() {
     // running; otherwise (and always with 0) everything off as before.
     static const char* const kShortOpts[] = {
         "Everything off (track power off, clients are told)",
-        "Only this bridge off, if the other bridge keeps running",
+        "Only the DCC bridge off, if the booster bridge keeps running",
         nullptr
     };
-    store.registerEnum("nf.dcc_short", ModuleId::DCC_HAL, 0, kShortOpts);
-    store.registerEnum("nf.cde_short", ModuleId::DCC_HAL, 0, kShortOpts);
-    store.registerUint32("nf.restart_ms",  1000, ModuleId::DCC_HAL);
-    store.registerUint8 ("nf.restart_max", 3,    ModuleId::DCC_HAL);
+    store.registerEnum("nf.dcc_short", ModuleId::DCC_HAL, CFG_NF_DCC_SHORT, kShortOpts);
+    // (nf.cde_short is gone, Nov 2026: a short on the booster bridge now
+    // follows sys.cde_mode, the same choice as an E-signal short.)
+    store.registerUint32("nf.restart_ms",  CFG_NF_RESTART_MS, ModuleId::DCC_HAL);
+    store.registerUint8("nf.restart_max", CFG_NF_RESTART_MAX,    ModuleId::DCC_HAL);
     // Current limit, DCC and SM only (Rob & Aiko, Oct 2026: in mA
     // instead of mW). Internally the time-averaged I^2 x RDS(on) of the
     // chip; the limit is the RMS current that may not be exceeded.
@@ -1059,33 +1101,33 @@ void _registerDefaultParams() {
     //     RDS(on) 200 / 700 mOhm (now fixed per chip in DccHal).
     //   pwr_shift: averaging time constant, 2^n ms.
     // The old dcc/sm .rds_mohm and .pwr_mw keys are ignored if stored.
-    store.registerUint32("dcc.sense_mv_a", 499,  ModuleId::DCC_HAL);
-    store.registerUint32("dcc.max_ma",     3500, ModuleId::DCC_HAL);
-    store.registerUint8 ("dcc.pwr_shift",  7,    ModuleId::DCC_HAL);
-    store.registerUint32("sm.sense_mv_a",  2490, ModuleId::DCC_HAL);
-    store.registerUint32("sm.max_ma",      1900, ModuleId::DCC_HAL);
-    store.registerUint8 ("sm.pwr_shift",   7,    ModuleId::DCC_HAL);
+    store.registerUint32("dcc.sense_mv_a", CFG_DCC_SENSE_MV_A,  ModuleId::DCC_HAL);
+    store.registerUint32("dcc.max_ma",     CFG_DCC_MAX_MA, ModuleId::DCC_HAL);
+    store.registerUint8("dcc.pwr_shift",  CFG_DCC_PWR_SHIFT,    ModuleId::DCC_HAL);
+    store.registerUint32("sm.sense_mv_a",  CFG_SM_SENSE_MV_A, ModuleId::DCC_HAL);
+    store.registerUint32("sm.max_ma",      CFG_SM_MAX_MA, ModuleId::DCC_HAL);
+    store.registerUint8("sm.pwr_shift",   CFG_SM_PWR_SHIFT,    ModuleId::DCC_HAL);
     // USB (LenzUsb, native USB CDC — XpressNet-over-USB, e.g. for
     // Rocrail) and debug/trace UART (Serial2) serial port settings —
     // see LenzUsb::begin(), setup()'s own comments, and
     // serial_config.h for how these are applied/defaults/rationale.
-    store.registerUint32("usb.baud", LENZ_USB_BAUD, ModuleId::LENZ_USB);
-    store.registerUint32("dbg.baud", 115200,        ModuleId::TRACE_LOG);
+    store.registerUint32("usb.baud", CFG_USB_BAUD, ModuleId::LENZ_USB);
+    store.registerUint32("dbg.baud", CFG_DBG_BAUD,        ModuleId::TRACE_LOG);
     static const char* const kDataBitsOpts[] = { "5", "6", "7", "8", nullptr };
     static const char* const kParityOpts[]   = { "None", "Even", "Odd", nullptr };
     static const char* const kStopBitsOpts[] = { "1", "2", nullptr };
-    store.registerEnum("usb.databits", ModuleId::LENZ_USB, 3, kDataBitsOpts);
-    store.registerEnum("usb.parity",   ModuleId::LENZ_USB, 0, kParityOpts);
-    store.registerEnum("usb.stopbits", ModuleId::LENZ_USB, 0, kStopBitsOpts);
-    store.registerEnum("dbg.databits", ModuleId::TRACE_LOG, 3, kDataBitsOpts);
-    store.registerEnum("dbg.parity",   ModuleId::TRACE_LOG, 0, kParityOpts);
-    store.registerEnum("dbg.stopbits", ModuleId::TRACE_LOG, 0, kStopBitsOpts);
-    store.registerBool  ("web.enable",   true,  ModuleId::WEBSERVER);
-    store.registerUint16("web.port",     80,    ModuleId::WEBSERVER);
+    store.registerEnum("usb.databits", ModuleId::LENZ_USB, CFG_USB_DATABITS, kDataBitsOpts);
+    store.registerEnum("usb.parity",   ModuleId::LENZ_USB, CFG_USB_PARITY, kParityOpts);
+    store.registerEnum("usb.stopbits", ModuleId::LENZ_USB, CFG_USB_STOPBITS, kStopBitsOpts);
+    store.registerEnum("dbg.databits", ModuleId::TRACE_LOG, CFG_DBG_DATABITS, kDataBitsOpts);
+    store.registerEnum("dbg.parity",   ModuleId::TRACE_LOG, CFG_DBG_PARITY, kParityOpts);
+    store.registerEnum("dbg.stopbits", ModuleId::TRACE_LOG, CFG_DBG_STOPBITS, kStopBitsOpts);
+    store.registerBool("web.enable",   CFG_WEB_ENABLE,  ModuleId::WEBSERVER);
+    store.registerUint16("web.port",     CFG_WEB_PORT,    ModuleId::WEBSERVER);
     // Auto-refresh interval (seconds) for the frequently-changing
     // table panels (Locomotives, Turnouts, Feedback, LocoNet Slots) —
     // see Webserver::_autoRefresh(). 0 = disabled.
-    store.registerUint16("web.refresh_sec", 4, ModuleId::WEBSERVER);
+    store.registerUint16("web.refresh_sec", CFG_WEB_REFRESH_SEC, ModuleId::WEBSERVER);
     // LnTcp (LocoNet-over-TCP / "LbServer") — off by default, matching
     // this project's convention for optional protocol endpoints (see
     // ln_tcp.h for the full design). Rob's own suggestion, requested
@@ -1094,19 +1136,19 @@ void _registerDefaultParams() {
     // Z21, a Fred via A3) to the LocoNet throttle holding the slot, as
     // Uhlenbrock "D4 20" messages (Piko handheld). Read live by
     // SlotServer::process100ms() — see SlotServer::_echoExtFunctions().
-    store.registerBool  ("ln.fn_ext_echo", true, ModuleId::LOCONET_HAL);
-    store.registerBool  ("lntcp.enable", false, ModuleId::LN_TCP);
-    store.registerUint16("lntcp.port",   LN_TCP_PORT_DEFAULT, ModuleId::LN_TCP);
+    store.registerBool("ln.fn_ext_echo", CFG_LN_FN_EXT_ECHO, ModuleId::LOCONET_HAL);
+    store.registerBool("lntcp.enable", CFG_LNTCP_ENABLE, ModuleId::LN_TCP);
+    store.registerUint16("lntcp.port",   CFG_LNTCP_PORT, ModuleId::LN_TCP);
     // TraceLog — off by default (a debug facility, not a normal
     // protocol server). See trace_log.h for the full design.
-    store.registerBool  ("debug.tcp_log_enable", false, ModuleId::TRACE_LOG);
-    store.registerUint16("debug.tcp_log_port", TRACE_LOG_PORT_DEFAULT, ModuleId::TRACE_LOG);
+    store.registerBool("debug.tcp_log_enable", CFG_DEBUG_TCP_LOG_ENABLE, ModuleId::TRACE_LOG);
+    store.registerUint16("debug.tcp_log_port", CFG_DEBUG_TCP_LOG_PORT, ModuleId::TRACE_LOG);
     // Where the trace goes: LAN (TCP viewer), the serial debug port
     // (Serial2, "dbg.baud"), or both. Serial only = no TCP socket.
     static const char* const kLogOutputOpts[] = {
         "LAN (TCP viewer)", "Serial debug port", "Both", nullptr
     };
-    store.registerEnum("debug.log_output", ModuleId::TRACE_LOG, 0, kLogOutputOpts);
+    store.registerEnum("debug.log_output", ModuleId::TRACE_LOG, CFG_DEBUG_LOG_OUTPUT, kLogOutputOpts);
     // Minimum level to show — TraceLevel enum (trace_log.h): 0=DEBUG,
     // 1=INFO, 2=WARNING, 3=ERROR. Default INFO, so DEBUG-level detail
     // is opt-in.
@@ -1118,7 +1160,7 @@ void _registerDefaultParams() {
         nullptr
     };
     store.registerEnum("debug.tcp_log_level", ModuleId::TRACE_LOG,
-                        (uint8_t)TraceLevel::DEBUG, kTraceLevelOpts);
+                        CFG_DEBUG_TCP_LOG_LEVEL, kTraceLevelOpts);
     // One enable flag per TraceSource (Rob: wanted to filter "per
     // bron" independently of level) — registered via a loop over the
     // enum, rather than one hand-written registerBool() call per
@@ -1128,7 +1170,7 @@ void _registerDefaultParams() {
     // itself is enabled), matching this facility's behaviour before
     // per-source filtering existed at all.
     for (uint8_t i = 0; i < (uint8_t)TraceSource::_COUNT; i++) {
-        store.registerBool(traceSourceEepromKey((TraceSource)i), true, ModuleId::TRACE_LOG);
+        store.registerBool(traceSourceEepromKey((TraceSource)i), CFG_DEBUG_SOURCE_ENABLE, ModuleId::TRACE_LOG);
     }
     store.load();
 }
