@@ -1419,6 +1419,7 @@ XNHandleResult XpressNetHandler::handleProgResult(uint8_t* r, uint8_t& l) {
     return XNHandleResult::REPLY;
 }
 
+/*  REPLACED 2026/12/05
 // ─────────────────────────────────────────────────────────────
 // handlePOM — Programming On Main: writes a CV on a specific loco
 //             address while it stays on the main track (no need to
@@ -1449,6 +1450,40 @@ XNHandleResult XpressNetHandler::handlePOM(const uint8_t* in, uint8_t il,
     }
     l = buildOk(r); return XNHandleResult::OK_SILENT;
 }
+*/
+// ─────────────────────────────────────────────────────────────
+// handlePOM — Programming On Main: writes or reads a CV on a specific
+//             loco address while it stays on the main track (no need
+//             to enter service mode). Daten 3 (in[4]) holds the
+//             operation in its upper 6 bits and the two MSBs of the
+//             10-bit CV number in its lowest 2 bits (XpressNet 4.0,
+//             §3.43): 0xEC+CC = write byte -> POM_WRITE,
+//             0xE4+CC = read (verify) byte -> POM_READ. Other
+//             operations (bit write) are not supported: 61 82.
+//             No direct response is expected (silent ack only).
+// ─────────────────────────────────────────────────────────────
+XNHandleResult XpressNetHandler::handlePOM(const uint8_t* in, uint8_t il,
+                                             uint8_t* r, uint8_t& l) {
+    if (il < 8) { l = buildError(r, 0x82); return XNHandleResult::REPLY; }
+    uint16_t locoAddr = decodeAddr(in[2], in[3]);
+    // The XpressNet POM sub-command encodes the CV number as CV-1 in
+    // the wire bytes; add 1 back to get the user-facing CV number,
+    // since that's what DCCPacketScheduler's opsProgramCV() and
+    // opsPOMreadCV() expect (they apply their own CV-1 adjustment).
+    uint16_t cv = (((uint16_t)(in[4] & 0x03) << 8) | in[5]) + 1;
+    uint8_t  op = in[4] & 0xFC;
+    Command cmd{};
+    if      (op == 0xEC) { cmd.type = CmdType::POM_WRITE; cmd.cvValue = in[6]; }
+    else if (op == 0xE4) { cmd.type = CmdType::POM_READ; }
+    else { l = buildError(r, 0x82); return XNHandleResult::REPLY; }
+    cmd.sourceId = _srcId; cmd.address = locoAddr; cmd.cv = cv;
+    if (!CommandBus::instance().dispatch(cmd)) {
+        l = buildError(r, 0x1F); return XNHandleResult::REPLY;
+    }
+    l = buildOk(r); return XNHandleResult::OK_SILENT;
+}
+
+
 
 // ─────────────────────────────────────────────────────────────
 // handleSetStartMode — accepts the "set start mode" command. Not
