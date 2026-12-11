@@ -28,8 +28,8 @@
 #define CFG_NET_IP                "192.168.0.200"
 #define CFG_NET_GATEWAY           "192.168.0.1"
 #define CFG_NET_SUBNET            "255.255.255.0"
-#define CFG_NET_HOSTNAME          "tmc-centrale"      // mDNS: tmc-centrale.local
-#define CFG_NET_MAC               "DE:AD:BE:EF:FE:ED" // give every board its own MAC
+#define CFG_NET_HOSTNAME          "tmc-centrale"      // mDNS: tmc-centrale.local (max 19 characters)
+#define CFG_NET_MAC               "auto"              // "auto" = DE:AD:BE:xx:yy:zz derived from the RP2350 unique ID (see _loadNetworkConfig())
 #define CFG_NET_WD_ENABLE         true                // W5500 watchdog (net_guard.h)
 
 // ── Web interface ───────────────────────────────────────────────
@@ -60,13 +60,12 @@
 
 // ── LocoNet ─────────────────────────────────────────────────────
 #define CFG_LN_FN_EXT_ECHO        true    // report F9-F28 changes as "D4 20" (Piko handheld)
+#define CFG_LN_TX_PAUSE_S         5       // s between send attempts while LocoNet TX fails (0 = no pause)
 #define CFG_LNTCP_ENABLE          false   // LocoNet over TCP (LbServer)
 #define CFG_LNTCP_PORT            1234
 
 // ── RS-Bus feedback ─────────────────────────────────────────────
 #define CFG_RSBUS_ENABLE          true
-#define CFG_RSBUS_DELTA_FILTER    false
-#define CFG_RSBUS_WATCHDOG_S      0      // 0 = off
 #define CFG_RSBUS_CLEAR_ON_POWER  false
 
 // ── DCC ─────────────────────────────────────────────────────────

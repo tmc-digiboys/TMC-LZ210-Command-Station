@@ -157,6 +157,16 @@ public:
     bool load();                // load from flash (called by begin())
     bool hasChanges() const { return _dirty; }
 
+    // ── Config migration (see _migrateConfig() in LZ210.ino) ──────
+    // valueIs(): true if `key` is a registered UINT8/UINT16/UINT32/
+    // BOOL/ENUM parameter whose current value equals `v`.
+    // stringIs(): same for a STRING parameter (exact match).
+    // resetToDefault(): sets one parameter back to its registered
+    // default and marks the store dirty; false if not registered.
+    bool valueIs       (const char* key, uint32_t v)       const;
+    bool stringIs      (const char* key, const char* v)    const;
+    bool resetToDefault(const char* key);
+
     // Persistent turnout states (separate file, max 1KB) — NO LONGER
     // CALLED anywhere (Rob: a flash write here, via the RP2350's
     // shared multicore lockout, appears to have been able to wedge

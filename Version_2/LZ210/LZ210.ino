@@ -12,15 +12,10 @@
 // - The RS-Bus Master library
 //   This library is provided in the repositories of the github of Aiko Pras: https://github.com/aikopras/RSbusMaster.git.
 //   It handles the communication with the RS-Bus feedback decoders.
-// - The Loconet2-master-TMC library
-//   This library can be found in the repositories on the github page of TMC-Digiboys: https://github.com/tmc-digiboys/Loconet2-Master-TMC.git.
-//   The Loconet2-TMC library implements the basic communication with the Loconet interface. This library is used by the Loconet module of the 
-//   LZ210. The interfcae implemented is based upon the loconet personall edition At this moment only the FREMO FREDS are supported.
 // - The DCCInterfaceMaster-TMC library
 //   This library implements the DCC interface of the LZ210. It can be foundein the following git hb repositroy https://github.com/tmc-digiboys/DCCInterfaceMaster-TMC.git.
 //   This library should be configured to use de RP 2040 in the variants- Z21PG. 
-// - The Embedded Template Library ( ETL ) by John Wellbelove
-//   This library provides for templates which are used in the loconet2-TMC-master library.
+//
 //
 //   Also the following items for building with the arduino IDE should be set:
 //   -  The LZ210 Version-2 Hardware is build around the olimex Pico2 XL development board, therefore this board should be selected in as 
@@ -36,7 +31,8 @@
 //   the LZ210 in the tools menu from the arduino IDE. Use is made of the board package that has to be selected is the olimex Pico2 XL by Earl Philhower, III.
 // 
 //   During the first LZ210 starts-up it will store default configuration values in the flash filesystem. These configuration parameters can later be modified 
-//   in the webpages. 
+//   in the webpages. One important Configuration parameter is the fixed ip address. This is set to 192.168.0.200, however initialy the LZ210 will request a DHCP    
+//   address, if connected to a gateway. 
 //
 //   When the power is connected to the LZ210, the builtin LED and the red status LED will start flashing indicating the LZ210 is starting-up. After Start-up, 
 //   the LZ210 enters the power-off mode. In order to bring the LZ210 to the operation state, a power-on command should be given via either a ROCO multimouse 
@@ -131,23 +127,38 @@
 #include "src/oled_display.h"
 #include <Ethernet.h>
 #include <EthernetBonjour.h>
+#include <pico/unique_id.h>     // pico_get_unique_board_id() — per-board MAC, see lz210ChipMac()
 #include "hardware/watchdog.h"
 #include "src/crash_diag.h"
 #include "src/net_guard.h"
 
-// Fallback MAC address and IP, used only if the corresponding
-// EEPROM-stored values ("net.mac"/"net.ip") are missing or invalid —
-// see _loadNetworkConfig() and setup1() below.
-static byte      mac[]    = { 0xDE, 0xAD, 0xBE, 0xEF, 0xFE, 0xED };
+// Fallback IP, used only if the EEPROM-stored "net.ip" is missing or
+// invalid — see setup1() below. (The MAC has no fixed fallback any
+// more: it is derived per board, see lz210ChipMac().)
 static IPAddress staticIp(192, 168, 0, 200);
 
 // W5500 watchdog (core1) — see src/net_guard.h.
 NetGuard gNetGuard;
 
+// gMdnsRunning — true while the mDNS responder has its multicast socket
+// open, i.e. the last EthernetBonjour.begin() returned 1 (setup1() and
+// _netReopen()). Shown on the web Status page. core1 only.
+bool gMdnsRunning = false;
+
 // After a W5500 hardware reset: reopen the UDP users. The TCP servers
 // re-listen by themselves (Ethernet library, on their next accept()).
 static void _netReopen(const char* hostname) {
-    if (hostname && hostname[0]) EthernetBonjour.begin(hostname);   // keeps its service records
+    if (hostname && hostname[0]) {
+        // begin() keeps the service records; returns 0 if the name can
+        // not be stored or no socket is free for the multicast port.
+        gMdnsRunning = EthernetBonjour.begin(hostname) != 0;
+        if (gMdnsRunning)
+            traceLog().logf(TraceLevel::INFO, TraceSource::SYSTEM,
+                            "mDNS: restarted after network chip reset");
+        else
+            traceLog().notef("[%lu] mDNS: FAILED to restart after network chip reset (no free socket?)",
+                             (unsigned long)millis());
+    }
     if (eepromStore().getBool("z21.enable", CFG_Z21_ENABLE)) gZ21Lan.reopenUdp();
 }
 
@@ -268,6 +279,8 @@ static void _bootDelay(uint32_t ms) {
 //      point on, loop() must call watchdog_update() regularly (see
 //      below) or the RP2350 will hard-reset itself.
 // ─────────────────────────────────────────────────────────────
+static void _migrateConfig();   // defined below _registerDefaultParams()
+
 void setup() {
     Serial2.begin(115200);
     gSerial2Ready = true;
@@ -301,7 +314,8 @@ pinMode(HW_EXT_GPIO_7, OUTPUT);
     LocoRepository::instance().begin();
 
     _registerDefaultParams();
-    EepromStore::instance().begin();
+    EepromStore::instance().begin();   // mounts LittleFS and loads the settings
+    _migrateConfig();                  // after the load — see _migrateConfig()
 
     // "dbg.baud"/"dbg.databits"/"dbg.parity"/"dbg.stopbits" (web
     // interface, USB/Serial panel) for the debug/trace UART (Serial2).
@@ -679,9 +693,9 @@ void loop() {
 //
 //  2. Initialises the W5500 Ethernet controller on its chip-select pin.
 //
-//  3. Loads the persisted MAC address (falling back to the hardcoded
-//     default `mac[]` if none is stored / the stored value is
-//     malformed) via _loadNetworkConfig(), and reads the DHCP-enabled
+//  3. Loads the MAC address via _loadNetworkConfig() (the stored one,
+//     or the one derived from the chip ID for "auto" / an empty or
+//     malformed value), and reads the DHCP-enabled
 //     flag plus the static IP/gateway/subnet values from EepromStore.
 //
 //  4. Brings up Ethernet:
@@ -783,13 +797,26 @@ void setup1() {
     gNetGuard.begin(storedMac, Ethernet.localIP() != IPAddress(0,0,0,0) ? hostname : "");
 
     if (Ethernet.localIP() != IPAddress(0,0,0,0)) {
-        EthernetBonjour.begin(hostname);
-        // Advertise the Z21 service only when Z21 is actually running.
-        if (eepromStore().getBool("z21.enable", CFG_Z21_ENABLE))
-            EthernetBonjour.addServiceRecord("TMC Centrale._z21",
-                                             eepromStore().getUint16("z21.port", CFG_Z21_PORT),
-                                             MDNSServiceUDP);
-        traceSerial.print("mDNS: "); traceSerial.print(hostname); traceSerial.println(".local \r\n");
+        // begin() returns 1 on success, 0 if the name can not be stored
+        // or no socket is free for the multicast port (EthernetBonjour.cpp).
+        gMdnsRunning = EthernetBonjour.begin(hostname) != 0;
+        if (gMdnsRunning) {
+            traceSerial.print("mDNS: "); traceSerial.print(hostname); traceSerial.println(".local started\r\n");
+            // Advertise the Z21 service only when Z21 is actually running.
+            // addServiceRecord() returns 0 if the record can not be stored
+            // OR its first announcement could not be sent (the record is
+            // then kept and announced on later queries).
+            if (eepromStore().getBool("z21.enable", CFG_Z21_ENABLE) &&
+                !EthernetBonjour.addServiceRecord("TMC Centrale._z21",
+                                                  eepromStore().getUint16("z21.port", CFG_Z21_PORT),
+                                                  MDNSServiceUDP)) {
+                traceSerial.println("mDNS: Z21 service record FAILED (not stored or not announced)\r\n");
+                traceLog().notef("[%lu] mDNS: Z21 service record FAILED", (unsigned long)millis());
+            }
+        } else {
+            traceSerial.print("mDNS: "); traceSerial.print(hostname); traceSerial.println(".local FAILED to start (no free socket?)\r\n");
+            traceLog().notef("[%lu] mDNS: FAILED to start (no free socket?)", (unsigned long)millis());
+        }
     } else {
         traceSerial.println("mDNS: no valid IP, skipped\r\n");
     }
@@ -874,7 +901,12 @@ void loop1() {
 void _registerDefaultParams() {
     auto& store = eepromStore();
     store.registerString("net.mac",      CFG_NET_MAC, 18, 0);
-    store.registerString("net.hostname", CFG_NET_HOSTNAME,       32, 0);
+    // 20 = 19 characters + terminating 0. registerString() clamps every
+    // STRING to 20 anyway (ParamDef::value.bytes[20]); this used to say
+    // 32, which suggested room that was never there.
+    static_assert(sizeof(CFG_NET_HOSTNAME) <= 20,
+                  "CFG_NET_HOSTNAME: max 19 characters (+ terminating 0)");
+    store.registerString("net.hostname", CFG_NET_HOSTNAME,       20, 0);
     store.registerString("net.ip",       CFG_NET_IP,      16, 0);
     store.registerString("net.gateway",  CFG_NET_GATEWAY,        16, 0);
 
@@ -1038,21 +1070,6 @@ void _registerDefaultParams() {
     // other present handhelds' expense.
     store.registerUint32("rs485.presence_to_ms", CFG_RS485_PRESENCE_TO_MS, ModuleId::XPRESSNET_RS485);
     store.registerBool("rsbus.enable", CFG_RSBUS_ENABLE,  ModuleId::RS_BUS_HAL);
-    // Delta filtering: newer feedback decoders already only report on a
-    // genuine change themselves, making our own filter redundant for
-    // them; older decoders can report unconditionally on every poll, in
-    // which case this filter prevents flooding connected clients.
-    // Configurable via the web interface's RS-Bus panel — see
-    // RsBusHal::loop().
-    store.registerBool("rsbus.delta_filter", CFG_RSBUS_DELTA_FILTER, ModuleId::RS_BUS_HAL);
-    // Watchdog: re-initialises the RS-Bus PIO receiver if no genuine
-    // poll result has been seen for this long while track power is on
-    // — 0 disables it entirely. Configurable via the web interface's
-    // RS-Bus panel — see RsBusHal::_checkWatchdog(). This registration
-    // was originally missing (Rob: the web field showed only its own
-    // label/hint text, no actual input — _printField() silently
-    // renders nothing for a key findParam() doesn't know about).
-    store.registerUint16("rsbus.watchdog_s", CFG_RSBUS_WATCHDOG_S, ModuleId::RS_BUS_HAL);
     // Whether the feedback table is cleared when track power is
     // switched off — see RsBusHal::onEvent()'s own comment for the
     // full rationale. Default false: keep the last-known state,
@@ -1137,6 +1154,10 @@ void _registerDefaultParams() {
     // Uhlenbrock "D4 20" messages (Piko handheld). Read live by
     // SlotServer::process100ms() — see SlotServer::_echoExtFunctions().
     store.registerBool("ln.fn_ext_echo", CFG_LN_FN_EXT_ECHO, ModuleId::LOCONET_HAL);
+    // LocoNet: while sending fails (no echo, e.g. bus power jumper
+    // missing), only try the physical bus once every this many seconds
+    // — see SlotServer::transmit(). Read live.
+    store.registerUint16("ln.tx_pause_s", CFG_LN_TX_PAUSE_S, ModuleId::LOCONET_HAL);
     store.registerBool("lntcp.enable", CFG_LNTCP_ENABLE, ModuleId::LN_TCP);
     store.registerUint16("lntcp.port",   CFG_LNTCP_PORT, ModuleId::LN_TCP);
     // TraceLog — off by default (a debug facility, not a normal
@@ -1172,30 +1193,122 @@ void _registerDefaultParams() {
     for (uint8_t i = 0; i < (uint8_t)TraceSource::_COUNT; i++) {
         store.registerBool(traceSourceEepromKey((TraceSource)i), CFG_DEBUG_SOURCE_ENABLE, ModuleId::TRACE_LOG);
     }
-    store.load();
+    // Version of the stored settings — see _migrateConfig(). Default 0,
+    // so a file written by firmware without this key reads as version 0.
+    // Not shown on any web page.
+    store.registerUint16("sys.cfg_ver", 0, 0);
+    store.load();   // no-op here: LittleFS is mounted (and the file
+                    // really loaded) by EepromStore::begin() in setup()
+}
+
+// ─────────────────────────────────────────────────────────────
+//  Config migration
+//
+//  Firmware before Dec 2026 wrote EVERY parameter to flash, including
+//  untouched defaults, so a default changed later never reached a
+//  board that had saved its settings once. EepromStore::commit() now
+//  only writes values that differ from their default; this table fixes
+//  the values that are already in flash.
+//
+//  Each entry: from settings version `ver` on, `key` has a new default.
+//  If the stored settings are older than `ver` and the value still
+//  equals the OLD default, it is set to the new (registered) default.
+//  A value the user changed to something else is kept. (A user who
+//  deliberately chose the old default gets the new one too: that can
+//  not be told apart.)
+//
+//  To add an entry: raise CFG_SETTINGS_VERSION by 1 and add a line with
+//  that version, the key and its old default (numeric: oldNum, string:
+//  oldStr). New boards and boards after a factory reset start at
+//  version 0, but their values are already the new defaults, so no
+//  entry changes anything there.
+// ─────────────────────────────────────────────────────────────
+#define CFG_SETTINGS_VERSION 1
+
+struct CfgMigration {
+    uint16_t    ver;      // settings version that introduced the new default
+    const char* key;
+    uint32_t    oldNum;   // old default (numeric types), if oldStr == nullptr
+    const char* oldStr;   // old default (STRING), or nullptr
+};
+
+static const CfgMigration kCfgMigrations[] = {
+    // (Version 1 had rsbus.watchdog_s 15 -> 0; that parameter was
+    //  removed on 9 Dec 2026, so the entry is gone. A stored value for
+    //  a key that is no longer registered is ignored by load() and
+    //  dropped at the next commit().)
+    { 0, nullptr, 0, nullptr },   // placeholder: keeps the array non-empty
+};
+
+static void _migrateConfig() {
+    auto& store = eepromStore();
+    uint16_t ver = store.getUint16("sys.cfg_ver", 0);
+    if (ver >= CFG_SETTINGS_VERSION) return;
+
+    for (const CfgMigration& m : kCfgMigrations) {
+        if (!m.key || m.ver <= ver) continue;
+        bool isOld = m.oldStr ? store.stringIs(m.key, m.oldStr)
+                              : store.valueIs (m.key, m.oldNum);
+        if (isOld && store.resetToDefault(m.key)) {
+            traceSerial.print("Settings: "); traceSerial.print(m.key);
+            traceSerial.print(" was the old default, now the new default\r\n");
+        }
+    }
+    store.setUint16("sys.cfg_ver", CFG_SETTINGS_VERSION);
+    char buf[48];
+    snprintf(buf, sizeof(buf), "Settings: version %u -> %u\r\n",
+             (unsigned)ver, (unsigned)CFG_SETTINGS_VERSION);
+    traceSerial.print(buf);
 }
 
 // ─────────────────────────────────────────────────────────────
 //  Load network configuration
 //
 //  _loadNetworkConfig() — fills outMac with the MAC address to use
-//  for the Ethernet controller. Starts from the hardcoded fallback
-//  `mac[]` array (copied in unconditionally first), then attempts to
-//  overwrite it with the value stored under the "net.mac" EEPROM key:
-//  if that string is at least 17 characters long (the minimum length
-//  of a valid "XX:XX:XX:XX:XX:XX" MAC string) and sscanf() succeeds in
-//  parsing all six hex byte groups from it, those six parsed bytes
-//  replace the fallback MAC. If the stored string is missing, too
-//  short, or malformed, the hardcoded fallback MAC simply remains in
-//  place — this function never leaves outMac uninitialised.
+//  for the Ethernet controller. Starts from the chip-derived MAC
+//  (lz210ChipMac()), then overwrites it with the value stored under
+//  "net.mac" if that is a valid "XX:XX:XX:XX:XX:XX" string. Never
+//  leaves outMac uninitialised.
+//
+//  Dec 2026: "auto" (the default), an empty or a malformed value give
+//  the MAC derived from this board's RP2350 unique ID — lz210ChipMac().
+//  The former default DE:AD:BE:EF:FE:ED (stored in flash on every
+//  board that ever saved its settings) counts as "auto" too, and is
+//  replaced by "auto" in flash, so every board gets a unique MAC at
+//  its first start with this firmware. The derived MAC is the same on
+//  every start of the same board. A MAC typed on the Internet page
+//  is used as it is.
 // ─────────────────────────────────────────────────────────────
-void _loadNetworkConfig(byte* outMac) {
-    memcpy(outMac, mac, 6);
-    const char* macStr = eepromStore().getString("net.mac", "");
-    if (strlen(macStr) >= 17) {
-        unsigned int b[6];
-        if (sscanf(macStr, "%x:%x:%x:%x:%x:%x",
-                   &b[0],&b[1],&b[2],&b[3],&b[4],&b[5]) == 6)
-            for (int i = 0; i < 6; i++) outMac[i] = (byte)b[i];
+
+// lz210ChipMac() — DE:AD:BE:xx:yy:zz, xx:yy:zz = 32-bit FNV-1a hash of
+// the 8-byte RP2350 unique board ID (top byte dropped). 0xDE = locally
+// administered (bit 1) unicast (bit 0 clear). Never returns the former
+// shared default DE:AD:BE:EF:FE:ED. Also used by the web interface.
+void lz210ChipMac(uint8_t out[6]) {
+    pico_unique_board_id_t id;
+    pico_get_unique_board_id(&id);
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < PICO_UNIQUE_BOARD_ID_SIZE_BYTES; i++) {
+        h ^= id.id[i];
+        h *= 16777619u;
     }
+    out[0] = 0xDE; out[1] = 0xAD; out[2] = 0xBE;
+    out[3] = (uint8_t)(h >> 16); out[4] = (uint8_t)(h >> 8); out[5] = (uint8_t)h;
+    if (out[3] == 0xEF && out[4] == 0xFE && out[5] == 0xED) out[5] ^= 0x01;
+}
+
+void _loadNetworkConfig(byte* outMac) {
+    lz210ChipMac(outMac);
+    const char* macStr = eepromStore().getString("net.mac", "");
+    if (strcasecmp(macStr, "DE:AD:BE:EF:FE:ED") == 0) {
+        // Former shared default: switch this board to "auto" for good.
+        eepromStore().setString("net.mac", "auto");
+        traceSerial.print("MAC: former default DE:AD:BE:EF:FE:ED replaced by auto\r\n");
+        return;
+    }
+    if (strcasecmp(macStr, "auto") == 0 || strlen(macStr) < 17) return;
+    unsigned int b[6];
+    if (sscanf(macStr, "%x:%x:%x:%x:%x:%x",
+               &b[0],&b[1],&b[2],&b[3],&b[4],&b[5]) == 6)
+        for (int i = 0; i < 6; i++) outMac[i] = (byte)b[i];
 }

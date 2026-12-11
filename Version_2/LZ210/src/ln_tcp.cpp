@@ -236,7 +236,10 @@ void LnTcp::_injectAndRelay(const uint8_t* data, uint8_t len) {
     if (len == 0 || len > sizeof(LnMsg::data)) return;
     LnMsg msg;
     memcpy(msg.data, data, len);
-    gLocoNet.bus().broadcast(msg, nullptr);
+    // Via SlotServer::transmit() (checksum left as the client sent it),
+    // so a LocoNet bus without power pauses this path too instead of
+    // blocking core1 for every message — see transmit()'s comment.
+    gLocoNet.slotServer().transmit(msg, false);
 }
 
 // ─────────────────────────────────────────────────────────────

@@ -513,7 +513,12 @@ void XpressNetRs485::_processSlaveReply(uint8_t addr,
     // Generic RX log — same two-point pattern as the other transports
     // (Z21, XpressNet-LAN/USB): every reply reaching this handler from
     // a polled RS485 slave, before any processing (Rob).
-    traceLog().logBytes(TraceLevel::DEBUG, TraceSource::XN_RS485, "RX", buf, len);
+    // 0x42 status queries are logged after the reply instead, by
+    // _logStatusQuery(), which leaves out identical repeats (MultiMaus
+    // in turnout mode: one per second) — see XNQueryLog.
+    const bool statusQuery = (buf[0] == 0x42);
+    if (!statusQuery)
+        traceLog().logBytes(TraceLevel::DEBUG, TraceSource::XN_RS485, "RX", buf, len);
     uint8_t h = buf[0];
 
     // Programming-mode tracking
@@ -564,7 +569,8 @@ void XpressNetRs485::_processSlaveReply(uint8_t addr,
     // (no address remapping needed for this transport, unlike Z21's
     // turnout FAdr conversion) — logged again anyway for consistency
     // with the same two-point pattern used everywhere else (Rob).
-    traceLog().logBytes(TraceLevel::DEBUG, TraceSource::XN_RS485, "-> XN", buf, len);
+    if (!statusQuery)
+        traceLog().logBytes(TraceLevel::DEBUG, TraceSource::XN_RS485, "-> XN", buf, len);
     XNHandleResult r = sRs485Handler.process(buf, len, resp, respLen);
 
     if ((r == XNHandleResult::REPLY || r == XNHandleResult::ERROR) && respLen > 0) {
@@ -576,7 +582,14 @@ void XpressNetRs485::_processSlaveReply(uint8_t addr,
         _rxMode();
         pio_sm_clear_fifos(pio2, 1);
         pio_sm_set_enabled(pio2, 1, true);
+        // TX log only after sending, so it never delays the reply
+        // within the slave's response window.
+        if (!statusQuery)
+            traceLog().logBytes(TraceLevel::DEBUG, TraceSource::XN_RS485, "TX", resp, respLen);
     }
+    if (statusQuery)
+        _logStatusQuery(addr, buf, len, resp,
+                        (r == XNHandleResult::REPLY || r == XNHandleResult::ERROR) ? respLen : 0);
     // REPLY_RAW: the response as plain data words, no call byte first —
     // the Z21PG's turnout echo (see XpressNetHandler::handleTurnout()).
     if (r == XNHandleResult::REPLY_RAW && respLen > 0) {
@@ -586,6 +599,7 @@ void XpressNetRs485::_processSlaveReply(uint8_t addr,
         _rxMode();
         pio_sm_clear_fifos(pio2, 1);
         pio_sm_set_enabled(pio2, 1, true);
+        traceLog().logBytes(TraceLevel::DEBUG, TraceSource::XN_RS485, "TX raw", resp, respLen);
     }
     // For BROADCAST_ONLY, flush immediately so the MultiMaus receives the
     // broadcast within its own response timeout
@@ -604,6 +618,40 @@ void XpressNetRs485::_processSlaveReply(uint8_t addr,
     // per-loco-broadcast skip.
     // (intentionally: no branch for OK_SILENT here — falls through
     // to the closing brace below, sending nothing)
+}
+
+// ─────────────────────────────────────────────────────────────
+//  _logStatusQuery() — see XNQueryLog in xpressnet_rs485.h
+// ─────────────────────────────────────────────────────────────
+void XpressNetRs485::_logStatusQuery(uint8_t addr, const uint8_t* q, uint8_t qLen,
+                                       const uint8_t* r, uint8_t rLen) {
+    if (addr > XN_RS485_MAX_SLAVES) return;
+    XNQueryLog& e  = _queryLog[addr];
+    uint32_t   now = millis();
+    bool fits = (qLen <= XN_QUERY_LOG_MAX_LEN) && (rLen <= XN_QUERY_LOG_MAX_LEN);
+    bool same = fits && e.qLen == qLen && e.rLen == rLen &&
+                memcmp(e.q, q, qLen) == 0 && memcmp(e.r, r, rLen) == 0;
+
+    if (same && (now - e.lastLogMs) < XN_QUERY_LOG_REPEAT_MS) {
+        if (e.repeats < 0xFFFF) e.repeats++;
+        return;
+    }
+    if (e.repeats)
+        traceLog().logf(TraceLevel::DEBUG, TraceSource::XN_RS485,
+                        "slave %u: previous status query repeated %u time(s), not logged",
+                        (unsigned)addr, (unsigned)e.repeats);
+    traceLog().logBytes(TraceLevel::DEBUG, TraceSource::XN_RS485, "RX", q, qLen);
+    traceLog().logBytes(TraceLevel::DEBUG, TraceSource::XN_RS485, "-> XN", q, qLen);
+    if (rLen) traceLog().logBytes(TraceLevel::DEBUG, TraceSource::XN_RS485, "TX", r, rLen);
+
+    e.repeats   = 0;
+    e.lastLogMs = now;
+    if (fits) {
+        memcpy(e.q, q, qLen); e.qLen = qLen;
+        memcpy(e.r, r, rLen); e.rLen = rLen;
+    } else {
+        e.qLen = 0; e.rLen = 0;     // never matches: always logged
+    }
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -671,6 +719,8 @@ void XpressNetRs485::_flushBroadcasts() {
         if (_bcQueue[i].pending) {
             _sendBroadcast(_bcQueue[i].data, _bcQueue[i].len,
                            XN_RS485_BC_REPEAT);
+            traceLog().logBytes(TraceLevel::DEBUG, TraceSource::XN_RS485, "TX broadcast",
+                                _bcQueue[i].data, _bcQueue[i].len);
             _bcQueue[i].pending = false;
         }
     }

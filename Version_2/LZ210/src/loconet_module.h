@@ -12,8 +12,8 @@
 
 #include "module_arch.h"
 #include "slot_server.h"
-#include "LocoNet2.h"
-#include "LocoNetStreamRP2040.h"
+#include "loconet/LocoNet2.h"
+#include "loconet/LocoNetStreamRP2040.h"
 
 #include "hardware_config.h"
 
@@ -61,6 +61,12 @@ public:
     // captures allowed) — see slot_server.cpp's own registration
     // comment for the full rationale.
     SlotServer& slotServer() { return _slotServer; }
+
+    // The physical LocoNet PHY as a bus consumer — passed as the
+    // `sender` argument of LocoNetBus::broadcast() to deliver a
+    // message to every consumer EXCEPT the physical bus (Bus skips the
+    // sender). Used by SlotServer::transmit() while sending is paused.
+    LocoNetConsumer* phyConsumer() { return &_phy; }
 
 private:
     // Member construction order is critical — do not reorder:

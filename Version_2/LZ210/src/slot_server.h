@@ -22,7 +22,7 @@
 #include "command_bus.h"
 #include "event_bus.h"
 #include "module_arch.h"
-#include "LocoNet2.h"
+#include "loconet/LocoNet2.h"
 
 // ─────────────────────────────────────────────────────────────
 //  TRK status byte bit flags (per LocoNet spec)
@@ -57,6 +57,36 @@ public:
 
     // Sets the track status byte (used by LocoNetModule on power changes)
     void    setTrkStatus(uint8_t t) { _trkStatus = t; }
+
+    // ── Physical transmit, with a pause while sending fails ──────
+    // transmit() — the single path by which this firmware puts a
+    // message on the physical LocoNet (SlotServer's TX queue and
+    // LnTcp both use it). Broadcasts `msg` on the LocoNetBus, so the
+    // PHY sends it and every other consumer (dispatcher, LnTcp) sees
+    // it. LocoNetPhy::send() blocks until it succeeds or has made
+    // LN_TX_RETRIES_MAX (25) attempts, so the result is LN_IDLE (sent)
+    // or LN_RETRY_ERROR (failed — typically no echo because the
+    // LocoNet bus has no power). A failed message is not retried.
+    //
+    // After a failure, sending is "paused": for "ln.tx_pause_s"
+    // seconds, messages are delivered to the other consumers only, not
+    // to the PHY, so core1 is not blocked for ~50-75 ms per message.
+    // After the pause the next message is tried on the bus again; if
+    // that succeeds, normal sending resumes. "ln.tx_pause_s" = 0 means
+    // no pause: every message is tried (and may block core1).
+    // fixChecksum: recompute the checksum first (as
+    // LocoNetDispatcher::send() does); LnTcp passes false to relay a
+    // client's message unchanged.
+    LN_STATUS transmit(LnMsg& msg, bool fixChecksum = true);
+
+    // State for the web interface. txFailing(): the last attempt on
+    // the physical bus failed. txFailRun(): messages not sent on the
+    // bus since then. txFailTotal(): messages not sent since start-up.
+    // txFailSinceMs(): millis() of the first failure of this series.
+    bool     txFailing()     const { return _txFailing; }
+    uint32_t txFailRun()     const { return _txFailRun; }
+    uint32_t txFailTotal()   const { return _txFailTotal; }
+    uint32_t txFailSinceMs() const { return _txFailSinceMs; }
 
     // Queues a LocoNet message for transmission (public for LocoNetModule)
     void queueMsg(const LnMsg& msg) { _queueMsg(msg); }
@@ -138,6 +168,13 @@ private:
     uint8_t _txHead = 0;
     uint8_t _txTail = 0;
 
+    // transmit() state — see transmit()'s comment above.
+    bool     _txFailing     = false;
+    uint32_t _txFailRun     = 0;   // messages not sent in this series
+    uint32_t _txFailTotal   = 0;   // messages not sent since start-up
+    uint32_t _txFailSinceMs = 0;   // first failure of this series
+    uint32_t _txLastTryMs   = 0;   // last real attempt on the bus
+
     // Enqueue a message for transmission. Returns false if the queue
     // was full and the message was dropped.
     bool _queueMsg(const LnMsg& msg);
@@ -161,7 +198,8 @@ private:
     // repository write lock. See the block comment in slot_server.cpp.
     LocoBase* _slotForUpdate(uint8_t slot);
 
-    // Flush all queued messages to the LocoNet bus
+    // Sends all queued messages via transmit(). Every message leaves
+    // the queue, sent or not, so a failing bus cannot block the queue.
     void _flushQueue(LocoNetDispatcher& dispatcher);
 
     // ── OPC (opcode) handler functions ───────────────────────

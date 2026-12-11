@@ -627,6 +627,7 @@ void Webserver::_buildSidebar(EthernetClient& c, const char* active) {
     _navItem(c, "rs485",    "RS485",        active);
     _navItem(c, "rsbus",    "RS-Bus HAL",   active);
     _navItem(c, "xpressnet","XpressNet",    active);
+    _navItem(c, "lnbus",    "LocoNet",      active);
     c.print(F("<div class='ns'>Tables</div>"));
     _navItem(c, "locos",    "Locomotives",  active);
     _navItem(c, "loconet",  "LocoNet Slots",active);
@@ -684,6 +685,7 @@ void Webserver::_handleRoot(EthernetClient& c, const char* panel) {
     if (strcmp(panel, "rs485")    == 0) { _panelRs485(c);    return; }
     if (strcmp(panel, "rsbus")    == 0) { _panelRsBus(c);    return; }
     if (strcmp(panel, "xpressnet") == 0) { _panelXpressNet(c); return; }
+    if (strcmp(panel, "lnbus")    == 0) { _panelLnBus(c);    return; }
     if (strcmp(panel, "fabriek")    == 0) { _panelFabriek(c);   return; }
     if (strcmp(panel, "locos")    == 0) { _panelLocos(c);    return; }
     if (strcmp(panel, "loconet")  == 0) { _panelLoconet(c);  return; }
@@ -711,6 +713,8 @@ void Webserver::_handleRoot(EthernetClient& c, const char* panel) {
 //  W5500 — same reasoning as _logSockets().
 // ─────────────────────────────────────────────────────────────
 extern bool gEthernetUsesDhcp;   // LZ210.ino, set in setup1()
+extern bool gMdnsRunning;        // LZ210.ino, set in setup1() / _netReopen()
+void lz210ChipMac(uint8_t out[6]); // LZ210.ino — this board's derived MAC
 
 // Prints a 6-byte MAC address as AA:BB:CC:DD:EE:FF.
 static void _printMac(EthernetClient& c, const uint8_t m[6]) {
@@ -718,6 +722,27 @@ static void _printMac(EthernetClient& c, const uint8_t m[6]) {
     snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X",
              m[0], m[1], m[2], m[3], m[4], m[5]);
     c.print(buf);
+}
+
+// LocoNet transmit state (SlotServer::transmit()), one line, for the
+// Status and LocoNet pages.
+static void _printLnTx(EthernetClient& c) {
+    const SlotServer& ss = gLocoNet.slotServer();
+    char buf[80];
+    if (!ss.txFailing()) {
+        c.print(F("<span class='on'>ok</span>"));
+    } else {
+        c.print(F("<span class='err'>no echo &mdash; LocoNet bus power/jumper?</span>"));
+        snprintf(buf, sizeof(buf), " (failing for %lu s, %lu message(s) not sent)",
+                 (unsigned long)((millis() - ss.txFailSinceMs()) / 1000),
+                 (unsigned long)ss.txFailRun());
+        c.print(buf);
+    }
+    if (ss.txFailTotal()) {
+        snprintf(buf, sizeof(buf), "; %lu not sent since start-up",
+                 (unsigned long)ss.txFailTotal());
+        c.print(buf);
+    }
 }
 
 // Readable text for a W5500 socket status register value (Sn_SR).
@@ -776,6 +801,8 @@ void Webserver::_panelStatus(EthernetClient& c) {
                  (unsigned long)((up / 60) % 60), (unsigned long)(up % 60));
         c.print(buf);
     }
+    c.print(F("</td></tr><tr><td>LocoNet transmit</td><td>"));
+    _printLnTx(c);
     c.print(F("</td></tr></table></fieldset>"));
 
     // ── Ethernet interface (actual, not the stored settings) ─
@@ -806,7 +833,9 @@ void Webserver::_panelStatus(EthernetClient& c) {
         if (!hn || !hn[0]) hn = "tmc-centrale";
         _printEscaped(c, hn);
     }
-    c.print(F(".local</td></tr></table>"
+    c.print(F(".local"));
+    if (!gMdnsRunning) c.print(F(" <span class='err'>(not running)</span>"));
+    c.print(F("</td></tr></table>"
               "<p class='hint'>Values as the network chip uses them right now. "
               "To change them, see the Internet page (takes effect after a "
               "restart).</p></fieldset>"));
@@ -1132,11 +1161,25 @@ void Webserver::_panelInternet(EthernetClient& c) {
               "<form method='POST' action='/config'>"
               "<input type='hidden' name='_p' value='internet'>"));
     c.print(F("<fieldset><legend>Network</legend>"));
+    {
+        uint8_t cm[6]; char buf[96];
+        lz210ChipMac(cm);
+        snprintf(buf, sizeof(buf),
+                 "<p class='hint'>MAC address: <b>auto</b> = derived from this "
+                 "board's chip: %02X:%02X:%02X:%02X:%02X:%02X. ",
+                 cm[0], cm[1], cm[2], cm[3], cm[4], cm[5]);
+        c.print(buf);
+        c.print(F("Or enter your own as AA:BB:CC:DD:EE:FF. "
+                  "Network settings take effect after a restart.</p>"));
+    }
     _printField(c, "net.mac",      "MAC address");
     _printField(c, "net.ip",       "IP address");
     _printField(c, "net.gateway",  "Gateway");
     _printField(c, "net.dhcp",     "DHCP");
-    c.print(F("</fieldset><fieldset><legend>mDNS</legend>"));
+    c.print(F("</fieldset><fieldset><legend>mDNS</legend>"
+              "<p class='hint'>Maximum 19 characters (stored as 19 + a "
+              "terminating 0). Use only letters, digits and hyphens. "
+              "Takes effect after a restart.</p>"));
     _printField(c, "net.hostname", "Hostname (.local)");
     c.print(F("</fieldset><button class='btn'>Save</button></form>"));
     _shellClose(c);
@@ -1717,34 +1760,20 @@ void Webserver::_panelRsBus(EthernetClient& c) {
     c.print(F("<fieldset><legend>RS-Bus</legend>"));
     _printField(c, "rsbus.enable", "Enabled");
     c.print(F("</fieldset>"
-              "<fieldset><legend>Feedback filtering</legend>"
-              "<p class='hint'>Newer feedback decoders only report when their "
-              "state actually changes. Older decoders may report "
-              "unconditionally on every poll cycle, which without filtering "
-              "can flood connected clients with duplicate messages. Disable "
-              "this only once all feedback decoders on the layout have been "
-              "replaced with newer, self-filtering ones.</p>"));
-    _printField(c, "rsbus.delta_filter", "Filter unchanged feedback");
-    c.print(F("</fieldset>"
-              "<fieldset><legend>Watchdog</legend>"
-              "<p class='hint'>If no genuine RS-Bus poll result is seen for "
-              "this long while track power is on, the PIO receiver is "
-              "automatically re-initialised. Confirmed useful when the "
-              "underlying RS-Bus receiver can get stuck (e.g. from noise "
-              "on the physical bus), which previously required a full "
-              "command-station reset to recover from. Set to 0 to disable.</p>"));
-    _printField(c, "rsbus.watchdog_s", "Watchdog timeout (seconds)");
-    c.print(F("</fieldset>"
-              "<fieldset><legend>Power on/off behaviour</legend>"
-              "<p class='hint'>RS-Bus feedback decoders normally have their "
-              "own power supply (or are powered via the RS-Bus itself), so "
-              "a DCC track power cycle does not physically reset them — by "
-              "default their last-known state is kept and simply shown "
-              "as-is. Enable this to instead clear the feedback table "
-              "whenever track power is switched off, so every session "
-              "starts from a known-empty state (each module then "
-              "reappears naturally as it reports in again).</p>"));
-    _printField(c, "rsbus.clear_on_power", "Clear feedback table on power off");
+              "<fieldset><legend>Track power (DCC) on/off behaviour</legend>"
+              "<p class='hint'>This concerns switching the track power (DCC "
+              "signal) on and off, not switching the command station itself "
+              "on and off. While track power is off, the RS-Bus is not "
+              "polled. When track power is switched on again, the RS-Bus is "
+              "restarted and every decoder sends its current state as soon "
+              "as it detects the polling signal, so the feedback table is "
+              "refreshed automatically. By default the last known state "
+              "remains visible while track power is off. Enable this option "
+              "to clear the table when track power is switched off; the "
+              "only practical difference is that a decoder that no longer "
+              "reports (removed or defective) does not keep showing its "
+              "last state.</p>"));
+    _printField(c, "rsbus.clear_on_power", "Clear feedback table when track power is switched off");
     c.print(F("</fieldset><button class='btn'>Save</button></form>"));
     _shellClose(c);
 }
@@ -1877,20 +1906,6 @@ void Webserver::_panelLoconet(EthernetClient& c) {
     }
     c.print(F("</table>"));
 
-    // F9-F28 reporting in Uhlenbrock D4 format — see
-    // SlotServer::_echoExtFunctions().
-    c.print(F("<form method='POST' action='/config'>"
-              "<input type='hidden' name='_p' value='loconet'>"
-              "<fieldset><legend>Functions F9-F28</legend>"
-              "<p class='hint'>Throttles such as the Piko handheld set F9-F28 "
-              "with Uhlenbrock-style D4 messages; those are always accepted. "
-              "With this on, the LZ210 also sends a D4 message to the slot "
-              "when F9-F28 of that loco are changed elsewhere (Rocrail, "
-              "MultiMaus, Z21, a Fred via F9-F12), so such a throttle shows "
-              "the right state. Throttles that do not know D4 should ignore "
-              "it (a Fred does); switch this off if one does not.</p>"));
-    _printField(c, "ln.fn_ext_echo", "Report F9-F28 changes as D4");
-    c.print(F("</fieldset><button class='btn'>Save</button></form>"));
 
     // Dispatch — puts a loco address into the same "released, ready
     // to be picked up" state a genuine LocoNet dispatch (from an
@@ -2027,6 +2042,45 @@ void Webserver::_panelXpressNet(EthernetClient& c) {
               "uses this to show the turnout position. Switch off if a Lenz "
               "handheld (LH100) has trouble with it.</p>"));
     _printField(c, "xn.rs485_sw_echo", "Echo turnout command to RS-485 handheld");
+    c.print(F("</fieldset><button class='btn'>Save</button></form>"));
+    _shellClose(c);
+}
+
+// ─────────────────────────────────────────────────────────────
+//  Panel: LocoNet — settings of the physical LocoNet bus. The slot
+//  table itself (and Dispatch) stays on the read-only "LocoNet Slots"
+//  page under Tables; LocoNet-over-TCP keeps its own page.
+// ─────────────────────────────────────────────────────────────
+void Webserver::_panelLnBus(EthernetClient& c) {
+    _shellOpen(c, "lnbus", "LocoNet");
+    c.print(F("<form method='POST' action='/config'>"
+              "<input type='hidden' name='_p' value='lnbus'>"));
+
+    // LocoNet transmit — see SlotServer::transmit().
+    c.print(F("<fieldset><legend>LocoNet transmit</legend>"
+              "<p class='hint'>If a message can not be sent on the LocoNet "
+              "bus (no echo, usually because the bus has no power: LocoNet "
+              "power jumper not fitted), the LZ210 stops using the bus for "
+              "this many seconds and then tries again with the next message. "
+              "Messages in between are not sent on the bus. "
+              "0 = no pause: every message is tried, which blocks the "
+              "network for about 50-75 ms per message.</p>"));
+    _printField(c, "ln.tx_pause_s", "Pause after a failed send (seconds, 0 = no pause)");
+    c.print(F("<p>Status: "));
+    _printLnTx(c);
+    c.print(F("</p></fieldset>"));
+
+    // F9-F28 reporting in Uhlenbrock D4 format — see
+    // SlotServer::_echoExtFunctions().
+    c.print(F("<fieldset><legend>Functions F9-F28</legend>"
+              "<p class='hint'>Throttles such as the Piko handheld set F9-F28 "
+              "with Uhlenbrock-style D4 messages; those are always accepted. "
+              "With this on, the LZ210 also sends a D4 message to the slot "
+              "when F9-F28 of that loco are changed elsewhere (Rocrail, "
+              "MultiMaus, Z21, a Fred via F9-F12), so such a throttle shows "
+              "the right state. Throttles that do not know D4 should ignore "
+              "it (a Fred does); switch this off if one does not.</p>"));
+    _printField(c, "ln.fn_ext_echo", "Report F9-F28 changes as D4");
     c.print(F("</fieldset><button class='btn'>Save</button></form>"));
     _shellClose(c);
 }

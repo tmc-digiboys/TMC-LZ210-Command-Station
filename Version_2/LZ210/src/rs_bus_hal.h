@@ -2,17 +2,23 @@
 //  rs_bus_hal.h  —  RS-Bus feedback HAL
 //
 //  Manages the RS-Bus master via PIO using the RSbusMaster library.
-//  Delivers feedback module data as FEEDBACK_BULK events on the
-//  EventBus whenever a module's state changes.
+//  Every feedback message received from the RS-Bus is passed on to
+//  the clients as a FEEDBACK_BULK event, unfiltered (decided with
+//  Aiko, 9 Dec 2026: no delta filter, no "free" delay, no watchdog).
 //
-//  Current-state queries (isSeen/getNibble/getSensorState) read
-//  directly from rsBus.fbState[] in the RSbusMaster library itself
-//  (which already tracks this: nibble values, receive counter and
-//  parity/sampling errors per address) — we therefore keep NO own
-//  copy of that information here anymore. Only for the broadcast
-//  decision (has the client already seen this?) do we keep a small,
-//  separate _lastSent cache; that is a different concept from "what
-//  is the current value" (fbState) — see loop().
+//  The current state per nibble is kept by the RSbusMaster library in
+//  rsBus.fbState[] (also receive counter and parity/sampling errors);
+//  every query reads it from there (getNibble() etc.).
+//
+//  TT bits (bits 6-5 of RsEntry.data, passed on as the TT of the ITNZ
+//  byte), XpressNet §2.15 — confirmed against the RSbus decoder
+//  library (format_nibble(): Feedback → 10, Switch → 01):
+//    00 = Schaltempfänger ohne Rückmeldung
+//    01 = Schaltempfänger mit Rückmeldung (bits = turnout positions)
+//    10 = Rückmeldebaustein (occupancy detector)
+//    11 = reserved
+//  RS-Bus address 128 carries programming-on-main read results (a GBM
+//  answers a DCC PoM verify there).
 //
 //  RS-Bus addressing — NOTE, two different numbering schemes:
 //    RS-Bus hardware (RSbusMaster, this file):       1-128
@@ -60,12 +66,12 @@ public:
     // Initialises the PIO RS-Bus master, configures TX/RX pins
     void begin() override;
 
-    // Polls RS-Bus feedback every 10ms, publishes FEEDBACK_BULK
-    // events for any modules whose state has changed
+    // Polls RS-Bus feedback every 10ms and publishes every received
+    // message as a FEEDBACK_BULK event
     void loop()  override;
 
-    // Reacts to POWER_ON (starts the RS-Bus, resets the cache) and
-    // POWER_OFF (stops the RS-Bus gracefully).
+    // Reacts to track power (DCC) on/off: POWER_ON starts the RS-Bus,
+    // POWER_OFF stops it gracefully.
     void onEvent(const Event& ev) override;
 
     // ── Sensor state queries ──────────────────────────────────
@@ -76,10 +82,8 @@ public:
     // module: 1-128, input: 0-7 (4 inputs per nibble)
     bool    getSensorState(uint8_t module, uint8_t input) const;
 
-    // Resets only what we ourselves still keep track of (_type,
-    // _lastSent for delta detection). rsBus.fbState[] itself is also
-    // reset here (see the .cpp) so a factory reset does not leave
-    // stale library data behind.
+    // Resets _type and the library's rsBus.fbState[] (see the .cpp),
+    // so a factory reset does not leave stale data behind.
     void    clearAll();
 
     // Returns true if the module at address addr (1-128) has ever
@@ -90,20 +94,18 @@ public:
     }
 
     // Returns one nibble (0 or 1) as a 4-bit value — read directly
-    // from the library's fbState. Used by LenzLAN for the initial
-    // RS-Bus state dump on connect.
+    // from the library's fbState. Used by every protocol for queries
+    // and state dumps, and by the web Feedback page.
     uint8_t getNibble(uint8_t addr, uint8_t nibble) const {
         if (addr < 1 || addr > 128 || nibble > 1) return 0;
         return rsBus.fbState[addr].nibble[nibble];
     }
 
-    // Returns the 2-bit decoder type from the last RS-Bus message
-    // received from this address (bits 6-5 of RsEntry.data, see
-    // RSbusMaster.cpp's ISR). Numeric meaning (00/01/10/11 → which
-    // decoder kind) is NOT yet confirmed — only kept for inspection,
-    // not yet used functionally elsewhere (e.g. not in the XpressNet
-    // 0x42 TT response). Not part of the library's fbState, so we
-    // still keep track of this ourselves.
+    // Returns the 2-bit decoder type (TT, see the top of this file)
+    // from the last RS-Bus message received from this address (bits
+    // 6-5 of RsEntry.data). Not part of the library's fbState, so we
+    // keep track of this ourselves. Passed on unchanged as the TT of
+    // the ITNZ byte.
     uint8_t getType(uint8_t addr) const {
         if (addr < 1 || addr > 128) return 0;
         return _type[addr];
@@ -126,29 +128,24 @@ public:
     }
 
 private:
-    uint8_t  _type[129] = {};      // Last received decoder type per address (2 bits, unverified meaning) — not in fbState[], so kept ourselves
-    uint8_t  _lastSent[129][2] = {};  // Last nibble value BROADCAST TO CLIENTS — for delta detection in loop(), a different concept than "current value" (that is fbState)
+    uint8_t  _type[129] = {};      // Last received decoder type (TT) per address — not in fbState[], so kept ourselves
 
     // Throttle timer for 10ms poll interval
     uint32_t _lastPollMs = 0;
 
-    // Watchdog: last time genuine RS-Bus traffic (any address) was
-    // actually seen, and whether we are currently expected to be
-    // receiving any (track power on) — see loop()'s own comment for
-    // the full rationale (Rob: RS-Bus stopped receiving entirely on
-    // the tmc-baan, mid-session, with no POWER_OFF/ON in between and
-    // the rest of the system — XpressNet — still fully responsive;
-    // only a full command-station reset recovered it, suggesting the
-    // underlying RSbusMaster PIO state machine itself got stuck rather
-    // than anything at our own loop()/EventBus level).
-    uint32_t _lastRxMs      = 0;
-    bool     _powered       = false;
-
-    // Re-initialises the PIO state machine if track power is on and
-    // no genuine RS-Bus poll result has been seen for too long — see
-    // this method's own comment in rs_bus_hal.cpp for the full
-    // rationale.
-    void _checkWatchdog(uint32_t now);
+    // Restart handling (Dec 2026). RSbusMaster::stop() only ASKS the
+    // end-of-cycle ISR to stop; the bus really stops ~45 ms later (up
+    // to ~0.7 s during its start-up phase), and until then start() is
+    // ignored (isRunning still true). The library has no getter for
+    // that state, so after a stop() a start() is only done once
+    // RSBUS_RESTART_GAP_MS have passed — otherwise a quick track power
+    // off/on would leave the RS-Bus off until the next power-on.
+    static constexpr uint32_t RSBUS_RESTART_GAP_MS = 1000;
+    uint32_t _stopMs        = 0;
+    bool     _stopDone      = false;   // a stop() was requested at _stopMs
+    bool     _startPending  = false;   // start() waits for the gap above
+    void _requestStop (uint32_t now);
+    void _requestStart(uint32_t now);
 };
 
 extern RsBusHal gRsBusHal;

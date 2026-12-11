@@ -380,6 +380,47 @@ bool EepromStore::setString(const char* key, const char* value) {
 }
 
 // ─────────────────────────────────────────────────────────────
+//  Config migration helpers — see eeprom_store.h
+// ─────────────────────────────────────────────────────────────
+bool EepromStore::valueIs(const char* key, uint32_t v) const {
+    int8_t i = _indexOf(key);
+    if (i < 0) return false;
+    const ParamDef& p = _params[i];
+    switch (p.type) {
+        case ParamType::UINT8:
+        case ParamType::ENUM:   return p.value.u8  == v;
+        case ParamType::UINT16: return p.value.u16 == v;
+        case ParamType::UINT32: return p.value.u32 == v;
+        case ParamType::BOOL:   return p.value.b   == (v != 0);
+        default:                return false;
+    }
+}
+
+bool EepromStore::stringIs(const char* key, const char* v) const {
+    int8_t i = _indexOf(key);
+    if (i < 0 || _params[i].type != ParamType::STRING) return false;
+    return strncmp((const char*)_params[i].value.bytes, v, sizeof(_params[i].value.bytes)) == 0;
+}
+
+bool EepromStore::resetToDefault(const char* key) {
+    int8_t i = _indexOf(key);
+    if (i < 0) return false;
+    memcpy(&_params[i].value, &_params[i].defaultValue, sizeof(_params[i].value));
+    _params[i].dirty = true;
+    _dirty = true;
+    _lastChangeMs = millis();
+    return true;
+}
+
+// _isDefault() — true if a parameter's value is byte-for-byte its
+// registered default. Both unions are zeroed at registration and only
+// the member of the parameter's type is written afterwards (strings:
+// strncpy pads with zeros), so a whole-union compare is exact.
+static bool _isDefault(const ParamDef& p) {
+    return memcmp(&p.value, &p.defaultValue, sizeof(p.value)) == 0;
+}
+
+// ─────────────────────────────────────────────────────────────
 //  Persistence — binary format
 //
 //  File format: [magic 4B][count 1B] + per param:
@@ -407,11 +448,23 @@ bool EepromStore::commit() {
     File f = LittleFS.open(EEPROM_STORE_FILE, "w");
     if (!f) return false;
 
+    // Only parameters that differ from their registered default are
+    // written (Dec 2026). A parameter left at its default is absent
+    // from the file, so it follows a new default in a later firmware
+    // automatically. Before, every parameter was written, so a default
+    // that was changed in the firmware never reached a board that had
+    // ever saved its settings (e.g. rsbus.watchdog_s 15 -> 0). Same
+    // file format: load() just reads fewer entries.
+    uint8_t n = 0;
+    for (uint8_t i = 0; i < _count; i++)
+        if (!_isDefault(_params[i])) n++;
+
     f.write((uint8_t*)&MAGIC, 4);
-    f.write(&_count, 1);
+    f.write(&n, 1);
 
     for (uint8_t i = 0; i < _count; i++) {
         ParamDef& p = _params[i];
+        if (_isDefault(p)) { p.dirty = false; continue; }
         f.write((uint8_t*)p.key, EEPROM_KEY_MAX_LEN);
         f.write((uint8_t*)&p.type, 1);
         f.write(&p.size, 1);

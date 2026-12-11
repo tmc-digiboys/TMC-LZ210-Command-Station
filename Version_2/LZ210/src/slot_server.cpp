@@ -13,7 +13,7 @@
 #include "loconet_module.h"    // gLocoNet.slotServer() — see the registerHandler() call below
 #include "xpressnet_handler.h"  // for gCentrale.shortCircuit
 #include "trace_log.h"
-#include "eeprom_store.h"       // eepromStore() — "ln.fn_ext_echo"
+#include "eeprom_store.h"       // eepromStore() — "ln.fn_ext_echo", "ln.tx_pause_s"
 #include <Arduino.h>
 #include <cstring>
 
@@ -110,28 +110,78 @@ bool SlotServer::_queueMsg(const LnMsg& msg)
     return true;
 }
 
-// _flushQueue() — attempts to send every currently queued message, in
-// FIFO order, via the dispatcher. Stops as soon as a send attempt
-// does not return LN_IDLE (meaning the bus is still busy / a
-// collision was detected), leaving the remaining queued messages in
-// place to be retried on a later call. Only advances _txHead past a
-// message once it has actually been accepted for transmission.
+// _flushQueue() — sends every currently queued message, in FIFO
+// order, via transmit(). LocoNetPhy::send() itself waits out bus
+// activity, CD/priority backoff and collisions (up to 25 attempts), so
+// anything other than LN_IDLE is a final failure, not "busy, try
+// later". Every message therefore leaves the queue, sent or not.
+// Before 2026-12-06 a failed message stayed at the head of the queue
+// and was retried on every loop for ever (no LocoNet bus power →
+// no echo), blocking core1 and every later LocoNet message.
 void SlotServer::_flushQueue(LocoNetDispatcher& dispatcher)
 {
+    (void)dispatcher;
     while (_txHead != _txTail) {
         LnMsg& msg = _txQueue[_txHead];
-        LN_STATUS s = dispatcher.send(&msg);
-        if (s != LN_IDLE) break;  // bus still busy, try again next loop
-        traceLog().logBytes(TraceLevel::DEBUG, TraceSource::LNET, "TX", msg.data, msg.length());
+        if (transmit(msg) == LN_IDLE)
+            traceLog().logBytes(TraceLevel::DEBUG, TraceSource::LNET, "TX", msg.data, msg.length());
         _txHead = (_txHead + 1) % LN_TX_QUEUE_SIZE;
     }
+}
+
+// transmit() — see slot_server.h's own comment.
+LN_STATUS SlotServer::transmit(LnMsg& msg, bool fixChecksum)
+{
+    if (fixChecksum) writeChecksum(msg);
+    LocoNetBus& bus = gLocoNet.bus();
+    uint32_t now    = millis();
+    uint16_t pauseS = eepromStore().getUint16("ln.tx_pause_s", CFG_LN_TX_PAUSE_S);
+
+    // Paused: deliver to every consumer except the physical bus
+    // (Bus::broadcast() skips the `sender`), without blocking core1.
+    if (_txFailing && pauseS != 0 &&
+        (now - _txLastTryMs) < (uint32_t)pauseS * 1000UL) {
+        bus.broadcast(msg, gLocoNet.phyConsumer());
+        _txFailRun++;
+        _txFailTotal++;
+        return LN_RETRY_ERROR;
+    }
+
+    _txLastTryMs = now;
+    LN_STATUS s = bus.broadcast(msg);
+
+    if (s == LN_IDLE) {
+        if (_txFailing) {
+            traceLog().logf(TraceLevel::INFO, TraceSource::LNET,
+                "TX ok again after %lu s (%lu message(s) not sent on the bus)",
+                (unsigned long)((now - _txFailSinceMs) / 1000),
+                (unsigned long)_txFailRun);
+            _txFailing = false;
+            _txFailRun = 0;
+        }
+        return s;
+    }
+
+    _txFailRun++;
+    _txFailTotal++;
+    if (!_txFailing) {   // one warning per series, not per message
+        _txFailing     = true;
+        _txFailSinceMs = now;
+        if (pauseS != 0)
+            traceLog().logf(TraceLevel::WARNING, TraceSource::LNET,
+                "TX failed (status %d, no echo?) - LocoNet bus power/jumper? "
+                "Retrying the bus every %u s", (int)s, (unsigned)pauseS);
+        else
+            traceLog().logf(TraceLevel::WARNING, TraceSource::LNET,
+                "TX failed (status %d, no echo?) - LocoNet bus power/jumper?", (int)s);
+    }
+    return s;
 }
 
 // ── process() ────────────────────────────────────────────────
 
 // process() — called once per LocoNetModule::loop() iteration. First
-// drains the TX queue (outside of any OPC callback, so any CD backoff
-// delay has had a chance to elapse). Then, under the repository write
+// drains the TX queue (outside of any OPC callback). Then, under the repository write
 // lock, repeatedly pops the next LocoNet-dirty loco (nextLnDirty())
 // and — provided it currently has a real slot assignment and is not
 // FREE — releases the lock temporarily to send its updated
@@ -143,7 +193,7 @@ void SlotServer::_flushQueue(LocoNetDispatcher& dispatcher)
 // hold) if either lock attempt times out.
 void SlotServer::process(LocoNetDispatcher& dispatcher)
 {
-    // First drain the TX queue — outside callbacks so CD backoff has elapsed
+    // First drain the TX queue (outside the OPC callbacks)
     _flushQueue(dispatcher);
 
     if (!_repo.lockWrite(200)) return;
@@ -1422,7 +1472,7 @@ void SlotServer::_handleUhliFun(LocoNetDispatcher& /*dispatcher*/,
 // was actually queued — a full TX queue retries on the next pass.
 //
 // Throttles that do not know D4 (e.g. Fred) should simply ignore it;
-// "ln.fn_ext_echo" (LocoNet Slots page) switches this off if one
+// "ln.fn_ext_echo" (LocoNet page) switches this off if one
 // turns out not to.
 void SlotServer::_echoExtFunctions(LocoBase* loco)
 {

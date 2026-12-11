@@ -216,9 +216,10 @@ private:
     void _panelRs485    (EthernetClient& c);  // XpressNet RS-485: pins, timing
     void _panelRsBus    (EthernetClient& c);  // RS-Bus: pins, poll interval
     void _panelXpressNet(EthernetClient& c);  // XpressNet: broadcast flags
+    void _panelLnBus    (EthernetClient& c);  // LocoNet: bus transmit pause, F9-F28 D4 reporting
     void _panelFabriek  (EthernetClient& c);  // Factory reset panel
     void _panelLocos    (EthernetClient& c);  // Loco table with clear button
-    void _panelLoconet  (EthernetClient& c);  // LocoNet slot table (LocoNet-controlled locos only)
+    void _panelLoconet  (EthernetClient& c);  // LocoNet slot table (LocoNet-controlled locos only) + Dispatch; read-only apart from Dispatch
     void _panelTurnouts (EthernetClient& c);  // Turnout table with clear button
     void _panelFeedback (EthernetClient& c);  // RS-Bus feedback table with clear button
 

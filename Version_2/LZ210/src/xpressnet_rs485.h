@@ -103,6 +103,30 @@ struct XNSlave {
 #define XN_BC_MAX_LEN     24
 
 // ─────────────────────────────────────────────────────────────
+//  XNQueryLog — debug-log de-duplication of 0x42 status queries
+//
+//  A MultiMaus in turnout mode asks for the state of the turnout on
+//  its screen (42 aa 8n) once per second, for as long as it stays in
+//  that mode. Logging every one of those (RX, -> XN and TX) floods the
+//  debug log. Per slave, the last query and its reply are kept: an
+//  identical query with an identical reply is only counted, and logged
+//  again (with the count) once per XN_QUERY_LOG_REPEAT_MS. A different
+//  query, or a different reply (turnout state changed), is logged at
+//  once. Only the log is affected: every query is still answered.
+// ─────────────────────────────────────────────────────────────
+#define XN_QUERY_LOG_MAX_LEN    8
+#define XN_QUERY_LOG_REPEAT_MS  60000UL
+
+struct XNQueryLog {
+    uint8_t  q[XN_QUERY_LOG_MAX_LEN];
+    uint8_t  qLen;
+    uint8_t  r[XN_QUERY_LOG_MAX_LEN];
+    uint8_t  rLen;
+    uint16_t repeats;        // identical queries not logged since lastLogMs
+    uint32_t lastLogMs;
+};
+
+// ─────────────────────────────────────────────────────────────
 //  XNBroadcast — one queued outgoing broadcast frame
 //
 //  Broadcasts (power state, loco info, feedback, etc.) are queued
@@ -191,6 +215,12 @@ public:
 
 private:
     XNSlave     _slaves[XN_RS485_MAX_SLAVES + 1];
+    XNQueryLog  _queryLog[XN_RS485_MAX_SLAVES + 1] = {};   // see XNQueryLog
+
+    // Logs one 0x42 status query from slave `addr` with its reply
+    // (RX, -> XN, TX), unless it is a repeat — see XNQueryLog.
+    void _logStatusQuery(uint8_t addr, const uint8_t* q, uint8_t qLen,
+                         const uint8_t* r, uint8_t rLen);
     uint8_t     _currentSlave = 1;
     XNBroadcast _bcQueue[XN_BC_QUEUE_SIZE];
     uint8_t     _rxBuf[XN_RS485_RX_BUF];
